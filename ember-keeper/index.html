@@ -1,0 +1,1107 @@
+<!doctype html>
+<html lang="en" data-version="1.0.0">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Ember Keeper — tend a sleepy campfire</title>
+<meta name="theme-color" content="#0b0910">
+<meta name="description" content="A cozy one-thumb game: catch drifting kindling to keep a drowsy campfire warm through the night.">
+<meta property="og:title" content="Ember Keeper">
+<meta property="og:description" content="Catch the drifting kindling. Keep the fire warm. A cozy one-thumb night in your pocket.">
+<meta property="og:type" content="website">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #0b0910; overflow: hidden; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    touch-action: none;
+  }
+  canvas {
+    display: block; touch-action: none; outline: none;
+    -webkit-user-select: none; user-select: none;
+  }
+  .sr {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="400" height="720" tabindex="0"
+  aria-label="Ember Keeper. A campfire sits at the bottom of the screen and kindling drifts down from the night sky. Slide your hands left and right to catch kindling and keep the fire warm. Arrow keys or A and D also move the hands. R restarts, M mutes."></canvas>
+<p class="sr">Ember Keeper: catch the falling kindling to keep the fire warm. Press the left and right arrow keys, or A and D, to move your hands. Press R to restart and M to mute.</p>
+<script>
+(() => {
+  'use strict';
+
+  const cv = document.getElementById('c');
+  const g = cv && cv.getContext ? cv.getContext('2d') : null;
+  if (!g) {
+    document.body.textContent = 'Ember Keeper needs a browser with canvas support.';
+    return;
+  }
+
+  const W = 400, H = 720;
+  cv.width = W;
+  cv.height = H;
+
+  const RM = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // ---------------------------------------------------------------- tuning
+  const TRACK_Y = 600;      // the line kindling is caught on
+  const CATCH_HALF = 50;    // half-width of the catch zone
+  const FEED = 9;           // warmth from the first catch
+  const FEED_FLOOR = 1.8;   // a catch is never worth nothing
+  const FEED_HALF = 55;     // by this score the blaze wants twice the fuel
+  const DECAY_BASE = 2.52;  // warmth lost per second, unassisted
+  const DECAY_PER_SCORE = 0.011; // and the fire grows hungrier as it brightens
+
+  const FALL_BASE = 65, FALL_GAIN = 0.13, FALL_MAX = 118;
+  const SPAWN_SLOW = 1.45, SPAWN_FAST = 0.78, SPAWN_RAMP = 0.005;
+  const SWAY_BASE = 8, SWAY_GAIN = 0.05, SWAY_MAX = 26;
+
+  const KEY_SPEED = 320;
+  const HAND_LERP = 0.3;
+
+  // ---------------------------------------------------------------- storage
+  const K_BEST = 'emberkeeper.best';
+  const K_MUTE = 'emberkeeper.mute';
+
+  function readNum(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw === null) return fallback;
+      const n = parseFloat(raw);
+      return isFinite(n) ? n : fallback;
+    } catch (e) { return fallback; }
+  }
+  function readBool(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw === null) return fallback;
+      return raw === '1';
+    } catch (e) { return fallback; }
+  }
+  function write(key, value) {
+    try { window.localStorage.setItem(key, String(value)); } catch (e) {}
+  }
+
+  let best = Math.max(0, Math.floor(readNum(K_BEST, 0)));
+  let muted = readBool(K_MUTE, false);
+
+  // ---------------------------------------------------------------- audio
+  let actx = null, master = null, noise = null;
+  let crackleClock = 0;
+
+  function audioInit() {
+    if (actx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = muted ? 0 : 0.85;
+      master.connect(actx.destination);
+      const sr = actx.sampleRate;
+      const len = Math.floor(sr * 0.6);
+      noise = actx.createBuffer(1, len, sr);
+      const data = noise.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    } catch (e) { actx = null; master = null; noise = null; }
+  }
+
+  function audioWake() {
+    if (!actx) return;
+    if (actx.state === 'suspended' && actx.resume) actx.resume();
+  }
+
+  function chime(n) {
+    if (!actx || !master || muted) return;
+    const t0 = actx.currentTime;
+    const scale = [523.25, 659.25, 783.99, 587.33, 880.0];
+    const f = scale[n % scale.length];
+    const o = actx.createOscillator();
+    const o2 = actx.createOscillator();
+    const gn = actx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = f;
+    o2.type = 'sine';
+    o2.frequency.value = f * 2;
+    gn.gain.setValueAtTime(0.0001, t0);
+    gn.gain.exponentialRampToValueAtTime(0.13, t0 + 0.012);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.5);
+    const g2 = actx.createGain();
+    g2.gain.value = 0.22;
+    o.connect(gn);
+    o2.connect(g2);
+    g2.connect(gn);
+    gn.connect(master);
+    o.start(t0); o.stop(t0 + 0.55);
+    o2.start(t0); o2.stop(t0 + 0.55);
+  }
+
+  function crackle() {
+    if (!actx || !master || !noise || muted) return;
+    const t0 = actx.currentTime;
+    const src = actx.createBufferSource();
+    src.buffer = noise;
+    const bp = actx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 700 + Math.random() * 900;
+    bp.Q.value = 1.6;
+    const gn = actx.createGain();
+    const amp = 0.02 + Math.random() * 0.035;
+    gn.gain.setValueAtTime(0.0001, t0);
+    gn.gain.exponentialRampToValueAtTime(amp, t0 + 0.006);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.09 + Math.random() * 0.14);
+    src.connect(bp); bp.connect(gn); gn.connect(master);
+    src.start(t0);
+    src.stop(t0 + 0.32);
+  }
+
+  function sleepSound() {
+    if (!actx || !master || muted) return;
+    const t0 = actx.currentTime;
+    const o = actx.createOscillator();
+    const gn = actx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(330, t0);
+    o.frequency.exponentialRampToValueAtTime(110, t0 + 1.7);
+    gn.gain.setValueAtTime(0.0001, t0);
+    gn.gain.exponentialRampToValueAtTime(0.12, t0 + 0.08);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 2.0);
+    o.connect(gn); gn.connect(master);
+    o.start(t0); o.stop(t0 + 2.1);
+    if (!noise) return;
+    const src = actx.createBufferSource();
+    src.buffer = noise;
+    const lp = actx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2400, t0);
+    lp.frequency.exponentialRampToValueAtTime(320, t0 + 1.6);
+    const ngn = actx.createGain();
+    ngn.gain.setValueAtTime(0.0001, t0);
+    ngn.gain.exponentialRampToValueAtTime(0.05, t0 + 0.1);
+    ngn.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.8);
+    src.connect(lp); lp.connect(ngn); ngn.connect(master);
+    src.start(t0); src.stop(t0 + 1.9);
+  }
+
+  function kindleSound() {
+    if (!actx || !master || muted) return;
+    const t0 = actx.currentTime;
+    const o = actx.createOscillator();
+    const gn = actx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(196, t0);
+    o.frequency.linearRampToValueAtTime(392, t0 + 0.32);
+    gn.gain.setValueAtTime(0.0001, t0);
+    gn.gain.exponentialRampToValueAtTime(0.09, t0 + 0.06);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.55);
+    o.connect(gn); gn.connect(master);
+    o.start(t0); o.stop(t0 + 0.6);
+  }
+
+  function applyMute() {
+    if (master && actx) {
+      master.gain.cancelScheduledValues(actx.currentTime);
+      master.gain.setValueAtTime(muted ? 0 : 0.85, actx.currentTime);
+    }
+  }
+
+  // ---------------------------------------------------------------- state
+  let state = 'start';   // 'start' | 'playing' | 'dead'
+  let paused = false;
+  let warmth = 100;
+  let score = 0;
+  let scoreStr = '0';
+  let bestStr = String(best);
+  let elapsed = 0;
+  let t = 0;             // ambient clock (frozen on the start card)
+  let deathT = 0;
+  let spawnTimer = 0.55;
+  let pulse = 0;
+  let handX = W / 2;
+  let handTarget = W / 2;
+  let keyLeft = false, keyRight = false;
+  let dragging = false;
+
+  const S_START = 'start', S_PLAY = 'playing', S_DEAD = 'dead';
+
+  // ---------------------------------------------------------------- pools
+  const I_MAX = 48;
+  const items = new Array(I_MAX);
+  for (let i = 0; i < I_MAX; i++) {
+    items[i] = { on: false, bx: 0, x: 0, y: 0, vy: 0, ph: 0, sw: 0, rot: 0, spin: 0, type: 0, passed: false };
+  }
+  let iNext = 0;
+
+  const P_MAX = 160;
+  const parts = new Array(P_MAX);
+  for (let i = 0; i < P_MAX; i++) {
+    parts[i] = { on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, size: 2, kind: 0, grav: 0 };
+  }
+  let pNext = 0;
+
+  function emit(x, y, vx, vy, life, size, kind, grav) {
+    const p = parts[pNext];
+    pNext = (pNext + 1) % P_MAX;
+    p.on = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy;
+    p.life = life; p.max = life; p.size = size; p.kind = kind; p.grav = grav;
+  }
+
+  // ---------------------------------------------------------------- scenery
+  const stars = new Array(78);
+  for (let i = 0; i < stars.length; i++) {
+    stars[i] = {
+      x: 12 + Math.random() * (W - 24),
+      y: 18 + Math.random() * 400,
+      r: 0.6 + Math.random() * 1.5,
+      a: 0.18 + Math.random() * 0.6,
+      p: Math.random() * Math.PI * 2
+    };
+  }
+
+  const TREES = [
+    { x: 14, h: 104, w: 38 }, { x: 54, h: 74, w: 28 }, { x: 94, h: 50, w: 20 },
+    { x: 306, h: 50, w: 20 }, { x: 346, h: 78, w: 29 }, { x: 388, h: 108, w: 40 }
+  ];
+
+  // ---------------------------------------------------------------- sprites
+  const glowCv = document.createElement('canvas');
+  glowCv.width = 192; glowCv.height = 192;
+  const glowG = glowCv.getContext('2d');
+  if (glowG) {
+    const rg = glowG.createRadialGradient(96, 96, 0, 96, 96, 96);
+    rg.addColorStop(0, 'rgba(255,178,102,0.95)');
+    rg.addColorStop(0.30, 'rgba(255,138,62,0.46)');
+    rg.addColorStop(0.66, 'rgba(255,120,50,0.14)');
+    rg.addColorStop(1, 'rgba(255,110,40,0)');
+    glowG.fillStyle = rg;
+    glowG.fillRect(0, 0, 192, 192);
+  }
+
+  const skyGrad = g.createLinearGradient(0, 0, 0, H);
+  skyGrad.addColorStop(0, '#0b0910');
+  skyGrad.addColorStop(0.45, '#141024');
+  skyGrad.addColorStop(0.80, '#1c1426');
+  skyGrad.addColorStop(1, '#241729');
+
+  const barGrad = g.createLinearGradient(26, 0, 374, 0);
+  barGrad.addColorStop(0, '#ff6a2b');
+  barGrad.addColorStop(0.6, '#ffa04a');
+  barGrad.addColorStop(1, '#ffcf84');
+
+  const baseGrad = g.createLinearGradient(0, H - 82, 0, H);
+  baseGrad.addColorStop(0, 'rgba(11,9,16,0)');
+  baseGrad.addColorStop(1, 'rgba(11,9,16,0.92)');
+
+  // ---------------------------------------------------------------- layout
+  const FIRE_X = W / 2;
+  const FIRE_Y = 654;
+  const MUTE_X = 366, MUTE_Y = 44, MUTE_R = 23;
+
+  // ---------------------------------------------------------------- fitting
+  function fit() {
+    const vw = window.innerWidth || W;
+    const vh = window.innerHeight || H;
+    const s = Math.min(vw / W, vh / H);
+    cv.style.width = Math.round(W * s) + 'px';
+    cv.style.height = Math.round(H * s) + 'px';
+  }
+  fit();
+  window.addEventListener('resize', fit);
+  window.addEventListener('orientationchange', fit);
+
+  // ---------------------------------------------------------------- reset
+  function resetRun() {
+    warmth = 100;
+    score = 0;
+    scoreStr = '0';
+    elapsed = 0;
+    deathT = 0;
+    spawnTimer = 0.55;
+    pulse = 0;
+    handX = W / 2;
+    handTarget = W / 2;
+    keyLeft = false;
+    keyRight = false;
+    dragging = false;
+    iNext = 0;
+    pNext = 0;
+    emberAcc = 0;
+    crackleClock = 0.3;
+    for (let i = 0; i < I_MAX; i++) items[i].on = false;
+    for (let i = 0; i < P_MAX; i++) parts[i].on = false;
+    bestStr = String(best);
+    state = S_PLAY;
+  }
+
+  function startRun() {
+    audioInit();
+    audioWake();
+    resetRun();
+    kindleSound();
+  }
+
+  function die() {
+    state = S_DEAD;
+    deathT = 0;
+    if (score > best) {
+      best = score;
+      bestStr = String(best);
+      write(K_BEST, best);
+    }
+    sleepSound();
+    for (let i = 0; i < 26; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 18 + Math.random() * 60;
+      emit(FIRE_X, FIRE_Y - 10, Math.cos(a) * sp * 0.5, -20 - Math.random() * 50,
+        1.2 + Math.random() * 1.4, 1.4 + Math.random() * 1.6, 0, 14);
+    }
+  }
+
+  // ---------------------------------------------------------------- input
+  function logicalX(clientX) {
+    const r = cv.getBoundingClientRect();
+    if (!r.width) return handTarget;
+    return (clientX - r.left) * (W / r.width);
+  }
+
+  function hitMute(clientX, clientY) {
+    const r = cv.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const x = (clientX - r.left) * (W / r.width);
+    const y = (clientY - r.top) * (H / r.height);
+    const dx = x - MUTE_X, dy = y - MUTE_Y;
+    return dx * dx + dy * dy <= (MUTE_R + 8) * (MUTE_R + 8);
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    write(K_MUTE, muted ? 1 : 0);
+    audioInit();
+    audioWake();
+    applyMute();
+    if (!muted) chime(2);
+  }
+
+  function clampX(x) {
+    const lo = 46, hi = W - 46;
+    return x < lo ? lo : (x > hi ? hi : x);
+  }
+
+  cv.addEventListener('pointerdown', (e) => {
+    if (e.cancelable) e.preventDefault();
+    audioInit();
+    audioWake();
+    if (hitMute(e.clientX, e.clientY)) { toggleMute(); return; }
+    if (state === S_START) { startRun(); handTarget = clampX(logicalX(e.clientX)); dragging = true; return; }
+    if (state === S_DEAD) {
+      if (deathT > 0.45) {
+        startRun();
+        handTarget = clampX(logicalX(e.clientX));
+        dragging = true;
+        if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
+      }
+      return;
+    }
+    dragging = true;
+    handTarget = clampX(logicalX(e.clientX));
+    if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
+  }, { passive: false });
+
+  cv.addEventListener('pointermove', (e) => {
+    if (state !== S_PLAY || !dragging) return;
+    if (e.cancelable) e.preventDefault();
+    handTarget = clampX(logicalX(e.clientX));
+  }, { passive: false });
+
+  cv.addEventListener('pointerup', () => { dragging = false; });
+  cv.addEventListener('pointercancel', () => { dragging = false; });
+
+  window.addEventListener('keydown', (e) => {
+    const k = e.key;
+    const code = e.code || '';
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A' || code === 'KeyA') { keyLeft = true; e.preventDefault(); }
+    else if (k === 'ArrowRight' || k === 'd' || k === 'D' || code === 'KeyD') { keyRight = true; e.preventDefault(); }
+    else if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'w' || k === 'W' || k === 's' || k === 'S'
+      || code === 'KeyW' || code === 'KeyS') { e.preventDefault(); }
+    else if (k === ' ' || k === 'Spacebar' || k === 'Enter') {
+      e.preventDefault();
+      audioInit(); audioWake();
+      if (state === S_START) startRun();
+      else if (state === S_DEAD && deathT > 0.25) startRun();
+    } else if (k === 'r' || k === 'R') {
+      audioInit(); audioWake();
+      startRun();
+    } else if (k === 'm' || k === 'M') {
+      toggleMute();
+    }
+  }, { passive: false });
+
+  window.addEventListener('keyup', (e) => {
+    const k = e.key;
+    const code = e.code || '';
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A' || code === 'KeyA') keyLeft = false;
+    else if (k === 'ArrowRight' || k === 'd' || k === 'D' || code === 'KeyD') keyRight = false;
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    paused = !!document.hidden;
+    last = 0;
+  });
+  window.addEventListener('blur', () => { paused = true; });
+  window.addEventListener('focus', () => { paused = false; last = 0; });
+
+  // ---------------------------------------------------------------- update
+  function spawnItem() {
+    const it = items[iNext];
+    iNext = (iNext + 1) % I_MAX;
+    it.on = true;
+    it.passed = false;
+    it.bx = 34 + Math.random() * (W - 68);
+    it.y = -30 - Math.random() * 50;
+    it.vy = Math.min(FALL_MAX, FALL_BASE + score * FALL_GAIN);
+    it.ph = Math.random() * Math.PI * 2;
+    it.sw = Math.min(SWAY_MAX, SWAY_BASE + score * SWAY_GAIN);
+    it.rot = Math.random() * Math.PI * 2;
+    it.spin = (Math.random() - 0.5) * 0.85;
+    it.type = (Math.random() * 3) | 0;
+    it.x = it.bx + Math.sin(it.ph) * it.sw;
+  }
+
+  function feedNow() {
+    const f = FEED * Math.pow(0.5, score / FEED_HALF);
+    return f < FEED_FLOOR ? FEED_FLOOR : f;
+  }
+
+  function catchItem(it) {
+    it.on = false;
+    score++;
+    scoreStr = String(score);
+    warmth = Math.min(100, warmth + feedNow());
+    pulse = 1;
+    chime(score);
+    for (let i = 0; i < 12; i++) {
+      const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.9;
+      const sp = 40 + Math.random() * 110;
+      emit(it.x, TRACK_Y - 4, Math.cos(a) * sp * 0.8, Math.sin(a) * sp,
+        0.5 + Math.random() * 0.7, 1.2 + Math.random() * 1.8, 1, 210);
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = 0; i < P_MAX; i++) {
+      const p = parts[i];
+      if (!p.on) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.on = false; continue; }
+      p.vy += p.grav * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.y > H + 20) p.on = false;
+    }
+  }
+
+  function update(dt) {
+    if (state === S_START) return; // the night holds still until you begin
+    t += dt;
+    updateParticles(dt);
+
+    // the fire keeps breathing its own embers in every state
+    const emberRate = state === S_DEAD ? 0.20 : 0.11;
+    emberAcc += dt;
+    while (emberAcc > emberRate) {
+      emberAcc -= emberRate;
+      const spread = 10 + Math.random() * (state === S_DEAD ? 16 : 24);
+      emit(FIRE_X + (Math.random() - 0.5) * spread * 2,
+        FIRE_Y - 18 - Math.random() * 14,
+        (Math.random() - 0.5) * 14,
+        -22 - Math.random() * 40,
+        0.9 + Math.random() * 1.5,
+        0.8 + Math.random() * 1.4, 0, -6);
+    }
+
+    if (state === S_DEAD) {
+      deathT += dt;
+      updateItems(dt, false);
+      return;
+    }
+    if (state !== S_PLAY) return;
+
+    elapsed += dt;
+    if (pulse > 0) pulse = Math.max(0, pulse - dt * 3.4);
+
+    // hands
+    if (keyLeft && !keyRight) {
+      handX -= KEY_SPEED * dt;
+      handTarget = handX;
+    } else if (keyRight && !keyLeft) {
+      handX += KEY_SPEED * dt;
+      handTarget = handX;
+    } else {
+      const k = 1 - Math.pow(1 - HAND_LERP, dt * 60);
+      handX += (handTarget - handX) * k;
+    }
+    handX = clampX(handX);
+
+    // kindling
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnItem();
+      const base = Math.max(SPAWN_FAST, SPAWN_SLOW - score * SPAWN_RAMP);
+      spawnTimer = base * (0.85 + Math.random() * 0.45);
+    }
+    updateItems(dt, true);
+
+    // warmth
+    warmth -= (DECAY_BASE + DECAY_PER_SCORE * score) * dt;
+    if (warmth <= 0) { warmth = 0; die(); return; }
+
+    // crackle bed
+    crackleClock -= dt;
+    if (crackleClock <= 0) {
+      crackle();
+      crackleClock = 0.22 + Math.random() * 0.85;
+    }
+  }
+
+  let emberAcc = 0;
+
+  function updateItems(dt, catching) {
+    for (let i = 0; i < I_MAX; i++) {
+      const it = items[i];
+      if (!it.on) continue;
+      const py = it.y;
+      it.y += it.vy * dt;
+      it.x = it.bx + Math.sin(it.ph + t * 1.1) * it.sw;
+      it.rot += it.spin * dt;
+
+      if (catching && !it.passed && py < TRACK_Y && it.y >= TRACK_Y) {
+        if (Math.abs(it.x - handX) <= CATCH_HALF) { catchItem(it); continue; }
+        it.passed = true;
+      }
+      if (it.y > H + 40) { it.on = false; }
+    }
+  }
+
+  // ---------------------------------------------------------------- drawing
+  function rr(x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + rad, y);
+    g.arcTo(x + w, y, x + w, y + h, rad);
+    g.arcTo(x + w, y + h, x, y + h, rad);
+    g.arcTo(x, y + h, x, y, rad);
+    g.arcTo(x, y, x + w, y, rad);
+    g.closePath();
+  }
+
+  function label(str, x, y, font, color, align) {
+    g.font = font;
+    g.fillStyle = color;
+    g.textAlign = align || 'left';
+    g.textBaseline = 'alphabetic';
+    g.fillText(str, x, y);
+  }
+
+  function drawSky() {
+    g.fillStyle = skyGrad;
+    g.fillRect(0, 0, W, H);
+
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      const tw = RM ? s.a : s.a * (0.62 + 0.38 * Math.sin(t * 1.3 + s.p));
+      g.globalAlpha = tw;
+      g.fillStyle = '#e8ddc8';
+      g.beginPath();
+      g.arc(s.x, s.y, s.r, 0, 6.2832);
+      g.fill();
+    }
+    g.globalAlpha = 1;
+
+    // moon
+    g.globalAlpha = 0.85;
+    if (glowG) {
+      g.globalAlpha = 0.30;
+      g.drawImage(glowCv, 300 - 66, 96 - 66, 132, 132);
+    }
+    g.globalAlpha = 1;
+    g.fillStyle = '#f2e6ca';
+    g.beginPath();
+    g.arc(300, 96, 26, 0, 6.2832);
+    g.fill();
+    g.fillStyle = '#e2d4b4';
+    g.beginPath();
+    g.arc(292, 88, 5, 0, 6.2832);
+    g.arc(306, 104, 3.6, 0, 6.2832);
+    g.arc(305, 84, 2.6, 0, 6.2832);
+    g.fill();
+
+    // far ridge
+    g.fillStyle = '#171226';
+    g.beginPath();
+    g.moveTo(0, 566);
+    g.bezierCurveTo(80, 528, 150, 552, 210, 544);
+    g.bezierCurveTo(280, 534, 330, 556, W, 536);
+    g.lineTo(W, H); g.lineTo(0, H);
+    g.closePath();
+    g.fill();
+
+    // trees
+    for (let i = 0; i < TREES.length; i++) {
+      const tr = TREES[i];
+      const baseY = 612;
+      g.fillStyle = '#0e0a17';
+      for (let k = 0; k < 3; k++) {
+        const hh = tr.h * (1 - k * 0.24);
+        const ww = tr.w * (1 - k * 0.26);
+        const yy = baseY - k * tr.h * 0.26;
+        g.beginPath();
+        g.moveTo(tr.x, yy - hh);
+        g.lineTo(tr.x - ww / 2, yy);
+        g.lineTo(tr.x + ww / 2, yy);
+        g.closePath();
+        g.fill();
+      }
+      g.fillRect(tr.x - 2.5, baseY - 8, 5, 14);
+    }
+
+    // ground
+    g.fillStyle = '#120e1b';
+    g.beginPath();
+    g.moveTo(0, 624);
+    g.bezierCurveTo(120, 610, 280, 618, W, 606);
+    g.lineTo(W, H); g.lineTo(0, H);
+    g.closePath();
+    g.fill();
+
+    g.fillStyle = '#191325';
+    g.beginPath();
+    g.moveTo(0, 644);
+    g.bezierCurveTo(120, 632, 280, 640, W, 628);
+    g.lineTo(W, H); g.lineTo(0, H);
+    g.closePath();
+    g.fill();
+  }
+
+  function flameShape(cx, baseY, h, w, wob) {
+    g.beginPath();
+    g.moveTo(cx - w, baseY);
+    g.bezierCurveTo(cx - w * 0.92, baseY - h * 0.42, cx - w * 0.55 + wob, baseY - h * 0.66, cx + wob * 0.6, baseY - h);
+    g.bezierCurveTo(cx + w * 0.58 + wob, baseY - h * 0.66, cx + w * 0.94, baseY - h * 0.42, cx + w, baseY);
+    g.quadraticCurveTo(cx, baseY + h * 0.16, cx - w, baseY);
+    g.closePath();
+    g.fill();
+  }
+
+  function drawFire() {
+    const lit = state !== S_DEAD;
+    const w01 = lit ? warmth / 100 : 0;
+    const glowR = (150 + w01 * 130) * (1 + Math.min(0.22, score / 700));
+
+    // ambient glow on the ground
+    if (glowG) {
+      g.globalAlpha = (lit ? 0.30 + w01 * 0.45 : 0.16) * (RM ? 1 : 0.94 + 0.06 * Math.sin(t * 1.7));
+      g.drawImage(glowCv, FIRE_X - glowR, FIRE_Y - glowR * 0.86, glowR * 2, glowR * 2);
+      g.globalAlpha = 1;
+    }
+
+    // logs
+    g.save();
+    g.translate(FIRE_X, FIRE_Y);
+    g.fillStyle = '#3a2a22';
+    rr(-38, -8, 76, 16, 7); g.fill();
+    g.fillStyle = '#4a3629';
+    g.save(); g.rotate(-0.22); rr(-34, -7, 68, 14, 6); g.fill(); g.restore();
+    g.save(); g.rotate(0.18); rr(-32, -6, 64, 13, 6); g.fill(); g.restore();
+    // coals
+    g.fillStyle = lit ? (w01 > 0.5 ? '#c8481a' : '#8a3413') : '#4a1f0e';
+    for (let i = 0; i < 5; i++) {
+      const cx = -22 + i * 11;
+      g.beginPath();
+      g.arc(cx, 1 + (i % 2) * 3, 3.4, 0, 6.2832);
+      g.fill();
+    }
+    g.restore();
+
+    if (!lit) {
+      // soft sleeping embers
+      const gl = 0.10 + 0.04 * Math.sin(t * 1.1);
+      g.globalAlpha = gl;
+      g.fillStyle = '#ff7a3a';
+      g.beginPath(); g.arc(FIRE_X, FIRE_Y - 2, 24, 0, 6.2832); g.fill();
+      g.globalAlpha = 1;
+      return;
+    }
+
+    const wf = RM ? 0 : Math.sin(t * 9.3) * 0.5 + Math.sin(t * 5.1 + 1.2) * 0.5;
+    const hMain = 26 + w01 * 62;
+    const grow = 1 + Math.min(0.5, score / 320);   // the blaze spreads as it feeds
+    const wMain = (20 + w01 * 6) * grow;
+    const side = 24 * Math.sqrt(grow);
+
+    g.beginPath();
+    g.fillStyle = 'rgba(255,140,60,0.30)';
+    flameShape(FIRE_X, FIRE_Y - 4, hMain * 1.32, wMain * 1.32, wf * 5);
+    g.fillStyle = '#ff7a33';
+    flameShape(FIRE_X, FIRE_Y - 4, hMain, wMain, wf * 7);
+    g.fillStyle = '#ffab52';
+    flameShape(FIRE_X - 1, FIRE_Y - 4, hMain * 0.74, wMain * 0.72, wf * 9);
+    g.fillStyle = '#ffe0a8';
+    flameShape(FIRE_X - 1, FIRE_Y - 4, hMain * 0.42, wMain * 0.40, wf * 11);
+    // side tongues
+    g.fillStyle = '#ff9440';
+    flameShape(FIRE_X - side, FIRE_Y - 3, hMain * 0.5, wMain * 0.42, wf * 13);
+    flameShape(FIRE_X + side - 1, FIRE_Y - 3, hMain * 0.44, wMain * 0.38, -wf * 12);
+
+    // inner heart
+    g.globalAlpha = 0.55;
+    if (glowG) g.drawImage(glowCv, FIRE_X - 45, FIRE_Y - 60, 90, 90);
+    g.globalAlpha = 1;
+  }
+
+  function drawItem(it) {
+    const fade = it.y > TRACK_Y ? Math.max(0, 1 - (it.y - TRACK_Y) / 110) : 1;
+    if (fade <= 0) return;
+    g.globalAlpha = fade;
+    if (glowG) {
+      g.globalAlpha = 0.20 * fade;
+      g.drawImage(glowCv, it.x - 30, it.y - 30, 60, 60);
+      g.globalAlpha = fade;
+    }
+    g.save();
+    g.translate(it.x, it.y);
+    g.rotate(it.rot);
+    g.lineJoin = 'round';
+    if (it.type === 0) {
+      // pinecone
+      g.fillStyle = '#c07a42';
+      g.beginPath(); g.ellipse(0, 2, 11, 16, 0, 0, 6.2832); g.fill();
+      g.fillStyle = '#8e5326';
+      for (let row = 0; row < 3; row++) {
+        for (let col = 0; col < 3; col++) {
+          const px = -6 + col * 6;
+          const py = -6 + row * 7;
+          g.beginPath();
+          g.ellipse(px, py, 4.6, 3.4, 0, 0, 3.1416);
+          g.fill();
+        }
+      }
+      g.fillStyle = '#6b3d1b';
+      g.fillRect(-1.6, -19, 3.2, 6);
+    } else if (it.type === 1) {
+      // twig
+      g.strokeStyle = '#a56b38';
+      g.lineWidth = 5;
+      g.lineCap = 'round';
+      g.beginPath(); g.moveTo(-11, 12); g.lineTo(9, -12); g.stroke();
+      g.beginPath(); g.moveTo(-6, -8); g.lineTo(12, 8); g.stroke();
+      g.fillStyle = '#d9a24a';
+      g.beginPath();
+      g.moveTo(-2, -4);
+      g.quadraticCurveTo(12, -14, 15, -2);
+      g.quadraticCurveTo(4, 4, -2, -4);
+      g.fill();
+    } else {
+      // pressed leaf
+      g.fillStyle = '#d4863a';
+      g.beginPath();
+      g.moveTo(0, -15);
+      g.bezierCurveTo(14, -8, 13, 8, 0, 15);
+      g.bezierCurveTo(-13, 8, -14, -8, 0, -15);
+      g.fill();
+      g.strokeStyle = '#8d4f1e';
+      g.lineWidth = 1.6;
+      g.beginPath(); g.moveTo(0, -14); g.lineTo(0, 15); g.stroke();
+      g.lineWidth = 1;
+      for (let i = 0; i < 3; i++) {
+        const yy = -6 + i * 7;
+        g.beginPath(); g.moveTo(0, yy); g.lineTo(-7, yy + 5); g.stroke();
+        g.beginPath(); g.moveTo(0, yy); g.lineTo(7, yy + 5); g.stroke();
+      }
+    }
+    g.restore();
+    g.globalAlpha = 1;
+  }
+
+  function handShape(sgn) {
+    const skin = '#f2cba3';
+    const shade = '#d9a377';
+    const line = '#96613c';
+    const tips = [-17, -20.5, -19, -14];
+    const fw = 10.5, r = 5.25;
+
+    g.lineJoin = 'round';
+    g.lineWidth = 2;
+    g.strokeStyle = line;
+    g.fillStyle = skin;
+
+    // one cupped mitt: palm with four fingers scalloped along the top edge
+    g.beginPath();
+    g.moveTo(-21, 27);
+    g.lineTo(-21, tips[0]);
+    for (let i = 0; i < 4; i++) {
+      g.arc(-21 + r + i * fw, tips[i], r, Math.PI, 2 * Math.PI, false);
+    }
+    g.lineTo(21, 27);
+    g.closePath();
+    g.fill();
+    g.stroke();
+
+    // finger creases
+    g.strokeStyle = 'rgba(150,97,60,0.55)';
+    g.lineWidth = 1.4;
+    for (let i = 1; i < 4; i++) {
+      const fx = -21 + i * fw;
+      g.beginPath();
+      g.moveTo(fx, tips[i] - 2);
+      g.lineTo(fx, -2);
+      g.stroke();
+    }
+
+    // thumb, on the outside edge
+    g.save();
+    g.translate(sgn * 17, 9);
+    g.rotate(sgn * -0.62);
+    g.fillStyle = skin;
+    g.strokeStyle = line;
+    g.lineWidth = 2;
+    rr(-6, -24, 12, 28, 6);
+    g.fill();
+    g.stroke();
+    g.restore();
+
+    // wrist band
+    g.fillStyle = shade;
+    g.strokeStyle = line;
+    g.lineWidth = 2;
+    rr(-19, 19, 38, 8, 4);
+    g.fill();
+    g.stroke();
+
+    // inner palm shadow + warm rim light along the fingers
+    g.fillStyle = 'rgba(190,130,90,0.30)';
+    g.beginPath();
+    g.ellipse(0, 6, 12, 7, 0, 0, 6.2832);
+    g.fill();
+
+    g.strokeStyle = 'rgba(255,208,156,0.85)';
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.moveTo(-19, -15);
+    g.quadraticCurveTo(-14, -21, -8, -18);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(2, -19);
+    g.quadraticCurveTo(8, -23, 15, -16);
+    g.stroke();
+  }
+
+  function drawHands() {
+    const cy = TRACK_Y;
+    // pool of light under the hands
+    if (glowG) {
+      g.globalAlpha = 0.16 + pulse * 0.30;
+      g.drawImage(glowCv, handX - 82, cy - 78, 164, 164);
+      g.globalAlpha = 1;
+    }
+    if (pulse > 0.02) {
+      g.strokeStyle = 'rgba(255,214,150,' + (pulse * 0.55).toFixed(3) + ')';
+      g.lineWidth = 2.5;
+      g.beginPath();
+      g.arc(handX, cy, 46 + (1 - pulse) * 62, 0, 6.2832);
+      g.stroke();
+    }
+    g.save();
+    g.translate(handX, cy);
+    g.save();
+    g.translate(-24, 0);
+    g.rotate(0.07);
+    handShape(-1);
+    g.restore();
+    g.save();
+    g.translate(24, 0);
+    g.rotate(-0.07);
+    handShape(1);
+    g.restore();
+    g.restore();
+  }
+
+  function drawParticles() {
+    for (let i = 0; i < P_MAX; i++) {
+      const p = parts[i];
+      if (!p.on) continue;
+      const a = Math.max(0, p.life / p.max);
+      if (p.kind === 1) g.fillStyle = 'rgba(255,226,160,' + (a * 0.95).toFixed(3) + ')';
+      else g.fillStyle = 'rgba(255,150,70,' + (a * 0.8).toFixed(3) + ')';
+      g.beginPath();
+      g.arc(p.x, p.y, p.size * (0.4 + a * 0.6), 0, 6.2832);
+      g.fill();
+    }
+    g.globalAlpha = 1;
+  }
+
+  function drawMuteButton() {
+    g.save();
+    g.globalAlpha = 0.9;
+    g.fillStyle = 'rgba(22,16,30,0.72)';
+    g.beginPath(); g.arc(MUTE_X, MUTE_Y, MUTE_R, 0, 6.2832); g.fill();
+    g.strokeStyle = 'rgba(255,190,140,0.28)';
+    g.lineWidth = 1.4;
+    g.stroke();
+    g.fillStyle = '#e9c9a4';
+    g.beginPath();
+    g.moveTo(MUTE_X - 8, MUTE_Y - 4.5);
+    g.lineTo(MUTE_X - 3.5, MUTE_Y - 4.5);
+    g.lineTo(MUTE_X + 2.5, MUTE_Y - 10);
+    g.lineTo(MUTE_X + 2.5, MUTE_Y + 10);
+    g.lineTo(MUTE_X - 3.5, MUTE_Y + 4.5);
+    g.lineTo(MUTE_X - 8, MUTE_Y + 4.5);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = '#e9c9a4';
+    g.lineWidth = 1.8;
+    g.lineCap = 'round';
+    if (muted) {
+      g.beginPath(); g.moveTo(MUTE_X + 6, MUTE_Y - 6); g.lineTo(MUTE_X + 14, MUTE_Y + 6); g.stroke();
+      g.beginPath(); g.moveTo(MUTE_X + 14, MUTE_Y - 6); g.lineTo(MUTE_X + 6, MUTE_Y + 6); g.stroke();
+    } else {
+      g.beginPath(); g.arc(MUTE_X + 3, MUTE_Y, 8, -0.9, 0.9); g.stroke();
+      g.beginPath(); g.arc(MUTE_X + 3, MUTE_Y, 13, -0.8, 0.8); g.stroke();
+    }
+    g.restore();
+  }
+
+  function drawHUD() {
+    label(scoreStr, 26, 70, '700 46px Georgia, "Times New Roman", serif', '#ffd9a8', 'left');
+    label('kindling', 28, 88, '600 11px "Segoe UI", system-ui, sans-serif', '#8b7d96', 'left');
+    label('best ' + bestStr, 326, 62, '600 13px "Segoe UI", system-ui, sans-serif', '#9b8ca6', 'right');
+
+    const x = 26, y = 106, w = 348, h = 13;
+    g.fillStyle = 'rgba(255,236,214,0.08)';
+    rr(x, y, w, h, 6.5); g.fill();
+    const frac = Math.max(0, Math.min(1, warmth / 100));
+    if (frac > 0.001) {
+      g.fillStyle = barGrad;
+      g.globalAlpha = 0.45 + frac * 0.55;
+      rr(x, y, Math.max(9, w * frac), h, 6.5); g.fill();
+      g.globalAlpha = 1;
+    }
+    g.strokeStyle = 'rgba(255,210,170,0.16)';
+    g.lineWidth = 1;
+    rr(x + 0.5, y + 0.5, w - 1, h - 1, 6.5); g.stroke();
+    label('warmth', x, y - 7, '600 10px "Segoe UI", system-ui, sans-serif', '#7f7289', 'left');
+
+    drawMuteButton();
+  }
+
+  function drawStartCard() {
+    g.fillStyle = 'rgba(10,7,16,0.45)';
+    g.fillRect(0, 0, W, H);
+
+    g.fillStyle = 'rgba(36,23,30,0.97)';
+    rr(46, 168, 308, 312, 26); g.fill();
+    g.strokeStyle = 'rgba(255,186,130,0.34)';
+    g.lineWidth = 1.5;
+    rr(46.75, 168.75, 306.5, 310.5, 26); g.stroke();
+
+    label('Ember Keeper', 200, 246, '700 38px Georgia, "Times New Roman", serif', '#ffd9a8', 'center');
+    g.fillStyle = 'rgba(255,190,130,0.35)';
+    g.fillRect(168, 262, 64, 1.5);
+
+    label('Catch the kindling.', 200, 300, '500 16px "Segoe UI", system-ui, sans-serif', '#cbb9a8', 'center');
+    label('Keep the fire warm.', 200, 324, '500 16px "Segoe UI", system-ui, sans-serif', '#cbb9a8', 'center');
+
+    g.fillStyle = '#ff9a4a';
+    rr(112, 354, 176, 58, 29); g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.16)';
+    rr(112, 354, 176, 24, 29); g.fill();
+    label('tap to begin', 200, 390, '700 17px "Segoe UI", system-ui, sans-serif', '#2b1406', 'center');
+
+    label('drag  ·  \u2190 \u2192  ·  R to restart', 200, 448, '500 12px "Segoe UI", system-ui, sans-serif', '#8b7d96', 'center');
+  }
+
+  function drawEndCard() {
+    const fade = Math.min(1, deathT / 0.55);
+    g.fillStyle = 'rgba(8,6,13,' + (0.62 * fade).toFixed(3) + ')';
+    g.fillRect(0, 0, W, H);
+
+    const rise = RM ? 0 : (1 - fade) * 18;
+    g.globalAlpha = fade;
+    g.fillStyle = 'rgba(36,23,30,0.97)';
+    rr(42, 194 + rise, 316, 322, 26); g.fill();
+    g.strokeStyle = 'rgba(255,186,130,0.34)';
+    g.lineWidth = 1.5;
+    rr(42.75, 194.75 + rise, 314.5, 320.5, 26); g.stroke();
+
+    label('the fire fell asleep', 200, 250 + rise, '600 23px Georgia, "Times New Roman", serif', '#ffc69a', 'center');
+
+    label(scoreStr, 200, 330 + rise, '700 62px Georgia, "Times New Roman", serif', '#ffd9a8', 'center');
+    label('kindling caught', 200, 354 + rise, '600 11px "Segoe UI", system-ui, sans-serif', '#9a8aa4', 'center');
+    label('best ' + bestStr, 200, 392 + rise, '600 14px "Segoe UI", system-ui, sans-serif', '#c8b6a6', 'center');
+
+    g.fillStyle = '#ff9a4a';
+    rr(96, 420 + rise, 208, 60, 30); g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.16)';
+    rr(96, 420 + rise, 208, 25, 30); g.fill();
+    label('warm it again', 200, 457 + rise, '700 17px "Segoe UI", system-ui, sans-serif', '#2b1406', 'center');
+
+    label('tap anywhere  ·  or press R', 200, 502 + rise, '500 12px "Segoe UI", system-ui, sans-serif', '#8b7d96', 'center');
+    g.globalAlpha = 1;
+  }
+
+  function drawPausedCard() {
+    g.fillStyle = 'rgba(8,6,13,0.55)';
+    g.fillRect(0, 0, W, H);
+    label('resting', 200, 358, '600 20px Georgia, "Times New Roman", serif', '#ffc69a', 'center');
+    label('the fire waits for you', 200, 386, '500 12px "Segoe UI", system-ui, sans-serif', '#9a8aa4', 'center');
+  }
+
+  function render() {
+    g.clearRect(0, 0, W, H);
+    drawSky();
+    drawFire();
+
+    for (let i = 0; i < I_MAX; i++) {
+      if (items[i].on) drawItem(items[i]);
+    }
+    drawParticles();
+    g.fillStyle = baseGrad;
+    g.fillRect(0, H - 82, W, 82);
+
+    if (state !== S_START) drawHands();
+    drawHUD();
+
+    if (state === S_START) drawStartCard();
+    if (state === S_DEAD) drawEndCard();
+    if (paused && state === S_PLAY) drawPausedCard();
+  }
+
+  // ---------------------------------------------------------------- loop
+  let last = 0;
+
+  function frame(ts) {
+    if (!last) last = ts;
+    let dt = (ts - last) / 1000;
+    last = ts;
+    if (!isFinite(dt) || dt < 0) dt = 0;
+    if (dt > 0.05) dt = 0.05;
+
+    if (!paused) update(dt);
+    render();
+    window.requestAnimationFrame(frame);
+  }
+
+  render();
+  window.requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
