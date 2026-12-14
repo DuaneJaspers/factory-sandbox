@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="en" data-version="1.0.1">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Hearthkeeper</title>
+<meta name="description" content="Hearthkeeper: feed the campfire. Starve it and it dies, stuff it and it rages.">
+<meta property="og:title" content="Hearthkeeper">
+<meta property="og:description" content="Feed the fire: starve it and it dies, stuff it and it rages.">
+<meta name="theme-color" content="#150f0d">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #0d0908; overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none; overscroll-behavior: none;
+  }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    display: block; touch-action: none; outline: none;
+    background: #150f0d;
+  }
+  #live {
+    position: absolute; left: -9999px; top: 0;
+    width: 1px; height: 1px; overflow: hidden;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="720" role="application" tabindex="0"
+  aria-label="Hearthkeeper. Tend a campfire. Move with arrow keys, WASD, or drag on touch. Carry logs into the fire to raise it, moss to cool it. Keep fire size between 30 and 85 to score. Above 90 it flares, below 20 it gutters. Press M to mute, P to pause, R to restart."></canvas>
+<div id="live" aria-live="polite"></div>
+<script>
+(() => {
+  "use strict";
+  const cv = document.getElementById("c");
+  if (!cv) return;
+  const g = cv.getContext && cv.getContext("2d");
+  if (!g) return;
+
+  const GAME_VERSION = "1.0.1";
+  const W = 480, H = 720, DPRCAP = 2;
+
+  // ---- tuning constants (balance model reads these by name) ----
+  const WARMTH_MAX = 100;
+  const DECAY_BASE = 3.2;
+  const DECAY_PER_SCORE = 0.03;
+  const FEED = 18;
+  const FEED_HALF = 25;
+  const FEED_FLOOR = 0;
+  const SPAWN_SLOW = 1.1;
+  const SPAWN_FAST = 1.1;
+  const SPAWN_RAMP = 0;
+  const FALL_BASE = 720;
+  const TRACK_Y = 720;
+  const OVERFEED_MAX = 90;
+
+  // ---- gameplay tuning ----
+  const START_S = 55;
+  const BAND_LO = 30, BAND_HI = 85;
+  const GUTTER = 20, FLARE = 90;
+  const MOSS_HIT = 14;
+  const FLARE_DECAY_MULT = 1.8;
+  const FLARE_EMBER_EVERY = 1.5;
+  const GUTTER_EXTRA = 1.5;
+  const SPAWN_EVERY = 1.1;
+  const MAX_PICKUPS = 7;
+  const ITEM_LIFE = 8;
+  const MOSS_FADE_START = 150;
+  const MOVE_SPEED = 260, MOVE_ACCEL = 1400, MOVE_FRICTION = 1500;
+  const CX = 240, CY = 360, CORE_R = 70;
+  const GRAB_R = 42, PICK_R = 22;
+  const HAND_OFFSET = 120;
+  const BX0 = 26, BX1 = W - 26, BY0 = 104, BY1 = H - 18;
+
+  const COL = {
+    bg: "#150f0d", d1: "#1c1411", d2: "#241914", d3: "#2d1f17", d4: "#3a271b",
+    text: "#ffe0b3", sub: "#c9a488", dim: "#9a7a63", faint: "#5c4232",
+    flameO: "#e2542a", flameM: "#f79433", flameC: "#ffd166",
+    log: "#a8703f", logD: "#7a4e2a", logE: "#d9a066",
+    moss: "#3e7d5c", mossD: "#2c5c44", mossL: "#6fae88",
+    panel: "#241813", panelE: "#6b4630", cool: "#6d7fa8", ash: "#8d8078"
+  };
+  const FONT = "system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif";
+
+  // ---- persistence ----
+  function loadNum(key, def) {
+    try {
+      const v = localStorage.getItem(key);
+      if (v === null) return def;
+      const n = JSON.parse(v);
+      return (typeof n === "number" || typeof n === "boolean") ? n : def;
+    } catch (e) { return def; }
+  }
+  function save(key, val) {
+    try { localStorage.setItem(key, String(val)); } catch (e) {}
+  }
+  let best = Math.max(0, Math.floor(Number(loadNum("hearthkeeper.best", 0)) || 0));
+  let muted = loadNum("hearthkeeper.mute", false) === true;
+
+  function motionOK() {
+    try {
+      return !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (e) { return true; }
+  }
+  let animate = motionOK();
+
+  // ---- audio ----
+  let ac = null, master = null, noiseBuf = null;
+  function ensureAudio() {
+    if (ac) { if (ac.state === "suspended") { try { ac.resume(); } catch (e) {} } return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ac = new AC();
+      master = ac.createGain(); master.gain.value = muted ? 0 : 0.5; master.connect(ac.destination);
+      const len = Math.floor(ac.sampleRate * 0.12);
+      noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    } catch (e) { ac = null; master = null; }
+  }
+  function tone(freq, endFreq, dur, type, vol, delay) {
+    if (!ac || muted || !master) return;
+    try {
+      const t0 = ac.currentTime + (delay || 0);
+      const o = ac.createOscillator(), gn = ac.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq, t0);
+      if (endFreq && endFreq !== freq) o.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t0 + dur);
+      gn.gain.setValueAtTime(0.0001, t0);
+      gn.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(gn); gn.connect(master); o.start(t0); o.stop(t0 + dur + 0.02);
+    } catch (e) {}
+  }
+  function sfxPickup() { tone(520, 640, 0.07, "triangle", 0.16, 0); }
+  function sfxLog() { tone(330, 500, 0.10, "triangle", 0.24, 0); tone(500, 660, 0.12, "sine", 0.14, 0.06); }
+  function sfxMoss() { tone(150, 92, 0.20, "sawtooth", 0.22, 0); }
+  function sfxFlare() { tone(110, 70, 0.28, "square", 0.12, 0); }
+  function sfxAsh() { tone(260, 90, 0.18, "sawtooth", 0.14, 0); }
+  function sfxFail() { tone(240, 190, 0.22, "triangle", 0.26, 0); tone(170, 120, 0.28, "triangle", 0.22, 0.2); tone(100, 50, 0.5, "sine", 0.26, 0.42); }
+  function sfxCrackle(level) {
+    if (!ac || muted || !master || !noiseBuf) return;
+    try {
+      const t0 = ac.currentTime;
+      const src = ac.createBufferSource(); src.buffer = noiseBuf;
+      const gn = ac.createGain();
+      gn.gain.setValueAtTime(0.01 + level * 0.05, t0);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.07);
+      src.connect(gn); gn.connect(master); src.start(t0); src.stop(t0 + 0.09);
+    } catch (e) {}
+  }
+  function setMute(m) {
+    muted = m; save("hearthkeeper.mute", muted);
+    if (master && ac) { try { master.gain.value = muted ? 0 : 0.5; } catch (e) {} }
+  }
+
+  // ---- state ----
+  let state = "title"; // title | playing | dead
+  let paused = false, autoPaused = false;
+  let S = START_S, score = 0, elapsed = 0, time = 0, sceneT = 0;
+  let spawnTimer = 0, emberTimer = 0, flareTotal = 0, gutterTotal = 0, wasFlaring = false;
+  let newBest = false;
+  let carryType = null, carryLife = 0;
+  let crackleTimer = 0, liveTimer = 0, lastLiveScore = -1, lastLiveState = "";
+  let shake = 0;
+
+  const pickups = [];
+  const cursor = { x: CX, y: CY + 160, vx: 0, vy: 0 };
+  const keys = { left: false, right: false, up: false, down: false };
+  const drag = { active: false, id: -1, x: CX, y: CY + 160 };
+
+  const parts = [];
+  for (let i = 0; i < 40; i++) parts.push({ x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, kind: 0 });
+  const floaters = [];
+  for (let i = 0; i < 12; i++) floaters.push({ x: 0, y: 0, life: 0, kind: 0 });
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function moveToward(v, target, maxStep) {
+    if (v < target) return Math.min(target, v + maxStep);
+    if (v > target) return Math.max(target, v - maxStep);
+    return target;
+  }
+
+  function reset() {
+    S = START_S; score = 0; elapsed = 0; sceneT = 0;
+    spawnTimer = 0.6; emberTimer = 0; flareTotal = 0; gutterTotal = 0; wasFlaring = false;
+    newBest = false;
+    carryType = null; carryLife = 0;
+    crackleTimer = 0; shake = 0;
+    paused = false; autoPaused = false;
+    pickups.length = 0;
+    cursor.x = CX; cursor.y = CY + 160; cursor.vx = 0; cursor.vy = 0;
+    keys.left = keys.right = keys.up = keys.down = false;
+    drag.active = false; drag.id = -1; drag.x = cursor.x; drag.y = cursor.y + HAND_OFFSET;
+    for (let i = 0; i < parts.length; i++) parts[i].life = 0;
+    for (let i = 0; i < floaters.length; i++) floaters[i].life = 0;
+    // seed two readable pickups around the fire
+    pickups.push({ type: "log", x: CX - 130, y: CY + 150, life: ITEM_LIFE, cool: 0, a: -0.35 });
+    pickups.push({ type: "moss", x: CX + 140, y: CY + 40, life: ITEM_LIFE, cool: 0, a: 0.5 });
+    lastLiveScore = -1; liveTimer = 0;
+    updateLive();
+  }
+
+  function startRun() {
+    reset();
+    state = "playing";
+    ensureAudio();
+    updateLive();
+  }
+
+  function die() {
+    state = "dead";
+    paused = false; autoPaused = false;
+    drag.active = false;
+    const fs = Math.floor(score);
+    if (fs > best) { best = fs; newBest = true; save("hearthkeeper.best", best); }
+    sfxFail();
+    shake = animate ? 1 : 0;
+    updateLive();
+  }
+
+  function spawnPickup() {
+    const mossShare = 0.45 - 0.25 * Math.min(1, elapsed / MOSS_FADE_START);
+    const type = Math.random() < mossShare ? "moss" : "log";
+    let x = CX, y = CY;
+    for (let attempt = 0; attempt < 14; attempt++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 118 + Math.random() * 190;
+      x = clamp(CX + Math.cos(ang) * rad, 46, W - 46);
+      y = clamp(CY + Math.sin(ang) * rad, 132, H - 74);
+      let ok = true;
+      for (let i = 0; i < pickups.length; i++) {
+        const p = pickups[i];
+        const dx = p.x - x, dy = p.y - y;
+        if (dx * dx + dy * dy < 62 * 62) { ok = false; break; }
+      }
+      if (ok) break;
+    }
+    pickups.push({ type: type, x: x, y: y, life: ITEM_LIFE, cool: 0, a: (Math.random() - 0.5) * 1.2 });
+  }
+
+  function burst(x, y, n, kind) {
+    let made = 0;
+    for (let i = 0; i < parts.length && made < n; i++) {
+      const p = parts[i];
+      if (p.life > 0) continue;
+      const a = Math.random() * Math.PI * 2;
+      const sp = 40 + Math.random() * 100;
+      p.x = x; p.y = y;
+      p.vx = Math.cos(a) * sp; p.vy = Math.sin(a) * sp - 20;
+      p.life = 0.4 + Math.random() * 0.35; p.max = p.life; p.kind = kind;
+      made++;
+    }
+  }
+  function addFloater(kind, x, y) {
+    for (let i = 0; i < floaters.length; i++) {
+      const f = floaters[i];
+      if (f.life > 0) continue;
+      f.x = x; f.y = y; f.life = 0.9; f.kind = kind;
+      return;
+    }
+  }
+
+  function updateFx(dt) {
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.life <= 0) continue;
+      p.life -= dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vy += 120 * dt; p.vx *= 0.98;
+      if (p.life < 0) p.life = 0;
+    }
+    for (let i = 0; i < floaters.length; i++) {
+      const f = floaters[i];
+      if (f.life <= 0) continue;
+      f.life -= dt; f.y -= 26 * dt;
+      if (f.life < 0) f.life = 0;
+    }
+    if (shake > 0) { shake -= dt * 2.4; if (shake < 0) shake = 0; }
+  }
+
+  function updateLive() {
+    const el = document.getElementById("live");
+    if (!el) return;
+    const fs = Math.floor(score);
+    let msg;
+    if (state === "title") msg = "Hearthkeeper title screen. Press any key or tap to start. Best score " + best + ".";
+    else if (state === "dead") msg = "Fire out. Score " + fs + ". Best " + best + ". Press R or tap to restart.";
+    else if (paused) msg = "Paused. Score " + fs + ", fire " + Math.round(S) + ". Press P or tap to resume.";
+    else msg = "Score " + fs + ", best " + best + ", fire " + Math.round(S) + ".";
+    if (el.textContent !== msg) el.textContent = msg;
+  }
+
+  // ---- update ----
+  function update(dt) {
+    time += dt;
+    if (state !== "playing") { updateFx(dt); return; }
+    if (paused) return;
+    sceneT += dt; elapsed += dt;
+
+    // cursor
+    if (drag.active) {
+      const tx = clamp(drag.x, BX0, BX1), ty = clamp(drag.y - HAND_OFFSET, BY0, BY1);
+      const k = 1 - Math.exp(-22 * dt);
+      cursor.x += (tx - cursor.x) * k; cursor.y += (ty - cursor.y) * k;
+      cursor.vx = 0; cursor.vy = 0;
+    } else {
+      let ix = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+      let iy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+      if (ix !== 0 || iy !== 0) {
+        if (ix !== 0 && iy !== 0) { ix *= 0.7071; iy *= 0.7071; }
+        cursor.vx += ix * MOVE_ACCEL * dt; cursor.vy += iy * MOVE_ACCEL * dt;
+      }
+      const fr = MOVE_FRICTION * dt;
+      if (ix === 0) cursor.vx = moveToward(cursor.vx, 0, fr);
+      if (iy === 0) cursor.vy = moveToward(cursor.vy, 0, fr);
+      const sp = Math.hypot(cursor.vx, cursor.vy);
+      if (sp > MOVE_SPEED) { cursor.vx = cursor.vx / sp * MOVE_SPEED; cursor.vy = cursor.vy / sp * MOVE_SPEED; }
+      cursor.x += cursor.vx * dt; cursor.y += cursor.vy * dt;
+    }
+    if (cursor.x < BX0) { cursor.x = BX0; cursor.vx = 0; } else if (cursor.x > BX1) { cursor.x = BX1; cursor.vx = 0; }
+    if (cursor.y < BY0) { cursor.y = BY0; cursor.vy = 0; } else if (cursor.y > BY1) { cursor.y = BY1; cursor.vy = 0; }
+
+    // fire decay
+    const flaring = S > FLARE, guttering = S < GUTTER;
+    let d = DECAY_BASE + DECAY_PER_SCORE * elapsed;
+    if (flaring) d *= FLARE_DECAY_MULT;
+    if (guttering) d += GUTTER_EXTRA;
+    if (flaring && !wasFlaring) sfxFlare();
+    wasFlaring = flaring;
+    S -= d * dt;
+    if (S < 0) S = 0;
+    if (S >= BAND_LO && S <= BAND_HI) score += dt;
+
+    // spawn
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnTimer += SPAWN_EVERY;
+      if (pickups.length < MAX_PICKUPS) spawnPickup();
+    }
+
+    // pickups: ageing, pickup, swap
+    for (let i = pickups.length - 1; i >= 0; i--) {
+      const p = pickups[i];
+      p.life -= dt;
+      if (p.cool > 0) p.cool -= dt;
+      if (p.life <= 0) { pickups.splice(i, 1); continue; }
+      if (p.cool > 0) continue;
+      const dx = p.x - cursor.x, dy = p.y - cursor.y;
+      if (dx * dx + dy * dy >= GRAB_R * GRAB_R) continue;
+      if (carryType === null) {
+        carryType = p.type; carryLife = p.life;
+        pickups.splice(i, 1);
+        sfxPickup();
+      } else {
+        const ot = carryType, ol = carryLife, ox = p.x - CX, oy = p.y - CY;
+        carryType = p.type; carryLife = p.life;
+        p.type = ot; p.life = ol; p.cool = 0.55;
+        const away = Math.max(92, Math.hypot(ox, oy));
+        const a = (ox === 0 && oy === 0) ? 0 : Math.atan2(oy, ox);
+        p.x = clamp(CX + Math.cos(a) * away, 46, W - 46);
+        p.y = clamp(CY + Math.sin(a) * away, 132, H - 74);
+        sfxPickup();
+      }
+    }
+    if (carryType !== null) {
+      carryLife -= dt;
+      if (carryLife <= 0) { carryLife = 0; carryType = null; }
+    }
+
+    // delivery into the fire core
+    if (carryType !== null) {
+      const dx = cursor.x - CX, dy = cursor.y - CY, reach = CORE_R + 14;
+      if (dx * dx + dy * dy < reach * reach) {
+        const inBand = S >= BAND_LO && S <= BAND_HI;
+        if (carryType === "log") {
+          S = Math.min(WARMTH_MAX, S + FEED);
+          if (inBand) { score += 2; addFloater(1, cursor.x, cursor.y - 52); }
+          addFloater(0, CX, CY - 92); sfxLog(); burst(CX, CY - 10, 7, 0);
+        } else {
+          S = Math.max(0, S - MOSS_HIT);
+          addFloater(2, CX, CY - 92); sfxMoss(); burst(CX, CY - 10, 6, 1);
+        }
+        carryType = null; carryLife = 0;
+      }
+    }
+
+    // flare: burning pickups to ash every 1.5 s
+    if (S > FLARE) {
+      flareTotal += dt; emberTimer += dt;
+      if (emberTimer >= FLARE_EMBER_EVERY) {
+        emberTimer -= FLARE_EMBER_EVERY;
+        if (pickups.length > 0) {
+          const idx = (Math.random() * pickups.length) | 0;
+          const p = pickups[idx];
+          burst(p.x, p.y, 8, 2); addFloater(3, p.x, p.y - 20);
+          pickups.splice(idx, 1);
+        } else {
+          addFloater(3, CX + (Math.random() * 140 - 70), CY - 80);
+        }
+        sfxAsh();
+        if (animate) shake = Math.max(shake, 0.35);
+      }
+    } else { emberTimer = 0; }
+    if (guttering) gutterTotal += dt;
+
+    // gentle crackle ambience
+    crackleTimer -= dt;
+    if (crackleTimer <= 0) { crackleTimer = 0.10 + Math.random() * 0.20; sfxCrackle(S / 100); }
+
+    // accessible live text (throttled)
+    liveTimer -= dt;
+    if (liveTimer <= 0) {
+      liveTimer = 0.5;
+      const fs = Math.floor(score);
+      if (fs !== lastLiveScore || state !== lastLiveState) { lastLiveScore = fs; lastLiveState = state; updateLive(); }
+    }
+
+    if (S <= 0) { S = 0; die(); }
+    updateFx(dt);
+  }
+
+  // ---- drawing helpers ----
+  function rr(x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + rad, y);
+    g.lineTo(x + w - rad, y);
+    g.quadraticCurveTo(x + w, y, x + w, y + rad);
+    g.lineTo(x + w, y + h - rad);
+    g.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    g.lineTo(x + rad, y + h);
+    g.quadraticCurveTo(x, y + h, x, y + h - rad);
+    g.lineTo(x, y + rad);
+    g.quadraticCurveTo(x, y, x + rad, y);
+    g.closePath();
+  }
+  function circle(x, y, r) { g.beginPath(); g.arc(x, y, r, 0, 6.2832); }
+
+  function drawLog(x, y, a, sc, alpha) {
+    g.save();
+    g.globalAlpha = alpha;
+    g.translate(x, y); g.rotate(a); g.scale(sc, sc);
+    g.fillStyle = COL.log; rr(-18, -7, 36, 14, 6); g.fill();
+    g.fillStyle = COL.logD;
+    g.fillRect(-11, -2, 22, 2);
+    g.fillStyle = COL.logE; circle(-17, 0, 6); g.fill();
+    g.fillStyle = COL.logD; circle(-17, 0, 2.4); g.fill();
+    g.fillStyle = COL.logE; circle(17, 0, 6); g.fill();
+    g.restore();
+  }
+  function drawMoss(x, y, sc, alpha) {
+    g.save();
+    g.globalAlpha = alpha;
+    g.translate(x, y); g.scale(sc, sc);
+    g.fillStyle = COL.mossD; circle(-7, 3, 11); g.fill();
+    g.fillStyle = COL.moss; circle(6, 2, 12); g.fill();
+    g.fillStyle = COL.moss; circle(-1, -6, 10); g.fill();
+    g.fillStyle = COL.mossL; circle(-4, -8, 4); g.fill();
+    g.fillStyle = COL.mossL; circle(7, -2, 3); g.fill();
+    g.restore();
+  }
+  function drawPickupItem(type, x, y, a, sc, alpha) {
+    if (type === "log") drawLog(x, y, a, sc, alpha);
+    else drawMoss(x, y, sc, alpha);
+  }
+
+  function drawScene() {
+    // backdrop
+    g.fillStyle = COL.bg;
+    g.fillRect(-20, -20, W + 40, H + 40);
+
+    // concentric warmth discs (flat), slightly swelling with fire size
+    const f = clamp(S / 100, 0, 1);
+    g.fillStyle = COL.d1; circle(CX, CY, 330); g.fill();
+    g.fillStyle = COL.d2; circle(CX, CY, 262); g.fill();
+    g.fillStyle = COL.d3; circle(CX, CY, 198); g.fill();
+    g.fillStyle = COL.d4; circle(CX, CY, 144); g.fill();
+
+    // calm warmth rings
+    const pulse = animate ? Math.sin(sceneT * 1.4) * 3 : 0;
+    g.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      const rad = 96 + i * 42 + f * 38 + pulse * (1 - i * 0.2);
+      g.strokeStyle = "rgba(255,160,90," + (0.16 - i * 0.04).toFixed(3) + ")";
+      circle(CX, CY, rad); g.stroke();
+    }
+
+    // stone ring
+    for (let i = 0; i < 8; i++) {
+      const a = i * 0.7854 + 0.39;
+      g.fillStyle = i % 2 === 0 ? "#4a3a30" : "#3b2e27";
+      circle(CX + Math.cos(a) * 66, CY + Math.sin(a) * 58 + 10, 11); g.fill();
+    }
+
+    // fire
+    const flick = animate ? Math.sin(sceneT * 9) * 0.05 + Math.sin(sceneT * 5.3) * 0.04 : 0;
+    const fs = clamp(0.35 + (f * 0.95), 0.35, 1.25) + flick;
+    // crossed logs under the fire
+    drawLog(CX - 8, CY + 28, -0.42, 1.35, 1);
+    drawLog(CX + 10, CY + 32, 0.5, 1.35, 1);
+    // flame blobs (flat)
+    if (S > 0) {
+      g.fillStyle = (S > FLARE) ? "#f0502a" : COL.flameO;
+      g.beginPath();
+      g.moveTo(CX, CY + 16);
+      g.quadraticCurveTo(CX - 54 * fs, CY + 10, CX - 30 * fs, CY - 42 * fs);
+      g.quadraticCurveTo(CX - 18 * fs, CY - 20 * fs, CX, CY - 92 * fs);
+      g.quadraticCurveTo(CX + 16 * fs, CY - 30 * fs, CX + 30 * fs, CY - 44 * fs);
+      g.quadraticCurveTo(CX + 56 * fs, CY + 10, CX, CY + 16);
+      g.fill();
+      g.fillStyle = COL.flameM;
+      g.beginPath(); g.moveTo(CX, CY + 14);
+      g.quadraticCurveTo(CX - 34 * fs, CY + 8, CX - 16 * fs, CY - 30 * fs);
+      g.quadraticCurveTo(CX - 6 * fs, CY - 18 * fs, CX + 2 * fs, CY - 62 * fs);
+      g.quadraticCurveTo(CX + 14 * fs, CY - 24 * fs, CX + 20 * fs, CY - 30 * fs);
+      g.quadraticCurveTo(CX + 36 * fs, CY + 8, CX, CY + 14);
+      g.fill();
+      g.fillStyle = COL.flameC;
+      g.beginPath(); g.moveTo(CX, CY + 12);
+      g.quadraticCurveTo(CX - 17 * fs, CY + 4, CX + 1 * fs, CY - 34 * fs);
+      g.quadraticCurveTo(CX + 18 * fs, CY + 4, CX, CY + 12);
+      g.fill();
+    } else {
+      g.fillStyle = COL.ash; circle(CX, CY + 12, 26); g.fill();
+    }
+
+    // pickups
+    for (let i = 0; i < pickups.length; i++) {
+      const p = pickups[i];
+      const alpha = p.life < 1.4 ? clamp(p.life / 1.4, 0, 1) : 1;
+      const bob = animate ? Math.sin(sceneT * 2.2 + p.x * 0.03) * 2 : 0;
+      g.fillStyle = "rgba(10,6,5,0.35)";
+      g.beginPath(); g.ellipse(p.x, p.y + 15, 16, 5, 0, 0, 6.2832); g.fill();
+      drawPickupItem(p.type, p.x, p.y + bob, p.a, 1, alpha);
+      if (p.cool > 0) {
+        g.strokeStyle = "rgba(255,224,179,0.35)";
+        g.lineWidth = 2;
+        circle(p.x, p.y, PICK_R + 2); g.stroke();
+      }
+    }
+
+    // particles
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.life <= 0) continue;
+      const a = p.life / p.max;
+      g.globalAlpha = a;
+      if (p.kind === 0) g.fillStyle = COL.flameC;
+      else if (p.kind === 1) g.fillStyle = COL.mossL;
+      else g.fillStyle = COL.ash;
+      g.fillRect(p.x - 2, p.y - 2, 4, 4);
+      g.globalAlpha = 1;
+    }
+
+    // cursor + carried item
+    const bob2 = carryType !== null && animate ? Math.sin(sceneT * 6) * 1.5 : 0;
+    const tipY = cursor.y - 30 + bob2;
+    // tongs
+    g.strokeStyle = "#d6d1c8";
+    g.lineWidth = 3;
+    g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(cursor.x - 5, cursor.y - 8); g.lineTo(cursor.x - 11, tipY);
+    g.moveTo(cursor.x + 5, cursor.y - 8); g.lineTo(cursor.x + 11, tipY);
+    g.stroke();
+    if (carryType !== null) {
+      drawPickupItem(carryType, cursor.x, tipY - 6, -0.25, 0.82, 1);
+    }
+    // palm
+    g.fillStyle = "#f0c9a4";
+    circle(cursor.x, cursor.y, 13); g.fill();
+    g.strokeStyle = "#3a2317";
+    g.lineWidth = 2;
+    circle(cursor.x, cursor.y, 13); g.stroke();
+    g.fillStyle = "#e2b592";
+    circle(cursor.x - 4, cursor.y + 6, 5); g.fill();
+
+    // floating text
+    g.textAlign = "center"; g.textBaseline = "middle";
+    for (let i = 0; i < floaters.length; i++) {
+      const fl = floaters[i];
+      if (fl.life <= 0) continue;
+      g.globalAlpha = clamp(fl.life * 1.6, 0, 1);
+      g.font = "700 16px " + FONT;
+      if (fl.kind === 0) g.fillStyle = COL.flameC;
+      else if (fl.kind === 1) g.fillStyle = COL.text;
+      else if (fl.kind === 2) g.fillStyle = COL.mossL;
+      else g.fillStyle = COL.ash;
+      const txt = fl.kind === 0 ? "+18" : (fl.kind === 1 ? "+2" : (fl.kind === 2 ? "-14" : "ASH"));
+      g.fillText(txt, fl.x, fl.y);
+      g.globalAlpha = 1;
+    }
+
+    // dim / flare overlays
+    if (state === "playing" && S < GUTTER) {
+      g.fillStyle = "rgba(8,10,22,0.42)";
+      g.fillRect(0, 0, W, H);
+    } else if (state === "playing" && S > FLARE) {
+      const pa = animate ? (0.07 + Math.sin(sceneT * 7) * 0.03) : 0.07;
+      g.fillStyle = "rgba(255,96,40," + pa.toFixed(3) + ")";
+      g.fillRect(0, 0, W, H);
+    }
+  }
+
+  function drawHud() {
+    // score
+    g.textAlign = "left"; g.textBaseline = "alphabetic";
+    g.fillStyle = COL.dim; g.font = "700 12px " + FONT; g.fillText("SCORE", 18, 30);
+    g.fillStyle = COL.text; g.font = "700 34px " + FONT; g.fillText(String(Math.floor(score)), 18, 64);
+    g.fillStyle = COL.dim; g.font = "600 13px " + FONT; g.fillText("BEST " + best, 18, 84);
+
+    // fire gauge
+    const bx = 158, by = 26, bw = 164, bh = 16;
+    g.textAlign = "center"; g.textBaseline = "alphabetic";
+    g.fillStyle = COL.dim; g.font = "700 11px " + FONT; g.fillText("FIRE", W / 2, 19);
+    g.fillStyle = COL.bar; rr(bx, by, bw, bh, 6); g.fill();
+    g.fillStyle = "#4a2f1c";
+    g.fillRect(bx + bw * (BAND_LO / 100), by + 2, bw * ((BAND_HI - BAND_LO) / 100), bh - 4);
+    let barCol = COL.flameM;
+    if (S < GUTTER) barCol = COL.cool;
+    else if (S > FLARE) barCol = COL.flameO;
+    const fillW = bw * clamp(S / 100, 0, 1);
+    g.fillStyle = barCol;
+    if (fillW > 2) { rr(bx, by, fillW, bh, 6); g.fill(); }
+    g.strokeStyle = "rgba(255,224,179,0.55)"; g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(bx + bw * 0.30, by - 3); g.lineTo(bx + bw * 0.30, by + bh + 3);
+    g.moveTo(bx + bw * 0.85, by - 3); g.lineTo(bx + bw * 0.85, by + bh + 3);
+    g.stroke();
+    const mx = bx + fillW;
+    g.fillStyle = COL.text; g.fillRect(clamp(mx - 1, bx - 1, bx + bw - 1), by - 5, 2, bh + 10);
+    g.font = "700 11px " + FONT;
+    if (S > FLARE) { g.fillStyle = COL.flameO; g.fillText("FLARE", W / 2, 60); }
+    else if (S < GUTTER) { g.fillStyle = COL.cool; g.fillText("GUTTER", W / 2, 60); }
+    else if (S >= BAND_LO && S <= BAND_HI) { g.fillStyle = COL.sub; g.fillText("STEADY", W / 2, 60); }
+
+    // mute button
+    const mbx = W - 88, mby = 14;
+    g.fillStyle = "#2a1d16"; rr(mbx, mby, 34, 34, 8); g.fill();
+    g.strokeStyle = COL.faint; g.lineWidth = 1.5; rr(mbx, mby, 34, 34, 8); g.stroke();
+    g.fillStyle = muted ? COL.dim : COL.text;
+    g.beginPath();
+    g.moveTo(mbx + 8, mby + 13); g.lineTo(mbx + 14, mby + 13);
+    g.lineTo(mbx + 20, mby + 8); g.lineTo(mbx + 20, mby + 26);
+    g.lineTo(mbx + 14, mby + 21); g.lineTo(mbx + 8, mby + 21);
+    g.closePath(); g.fill();
+    if (muted) {
+      g.strokeStyle = COL.flameO; g.lineWidth = 2.5; g.beginPath();
+      g.moveTo(mbx + 23, mby + 12); g.lineTo(mbx + 30, mby + 22);
+      g.moveTo(mbx + 30, mby + 12); g.lineTo(mbx + 23, mby + 22);
+      g.stroke();
+    } else {
+      g.strokeStyle = COL.sub; g.lineWidth = 2;
+      g.beginPath(); g.arc(mbx + 21, mby + 17, 6, -0.9, 0.9); g.stroke();
+    }
+
+    // pause button
+    const pbx = W - 48, pby = 14;
+    g.fillStyle = "#2a1d16"; rr(pbx, pby, 34, 34, 8); g.fill();
+    g.strokeStyle = COL.faint; g.lineWidth = 1.5; rr(pbx, pby, 34, 34, 8); g.stroke();
+    const pOn = (state === "paused" || paused);
+    g.fillStyle = pOn ? COL.flameC : COL.text;
+    if (pOn) {
+      g.beginPath();
+      g.moveTo(pbx + 13, pby + 9); g.lineTo(pbx + 25, pby + 17); g.lineTo(pbx + 13, pby + 25);
+      g.closePath(); g.fill();
+    } else {
+      g.fillRect(pbx + 11, pby + 9, 4, 16);
+      g.fillRect(pbx + 19, pby + 9, 4, 16);
+    }
+  }
+
+  function drawTitle() {
+    g.fillStyle = "rgba(18,12,10,0.70)"; g.fillRect(0, 0, W, H);
+    g.textAlign = "center"; g.textBaseline = "alphabetic";
+    g.fillStyle = COL.text; g.font = "800 42px " + FONT; g.fillText("HEARTHKEEPER", W / 2, 152);
+    g.fillStyle = COL.sub; g.font = "600 15px " + FONT;
+    g.fillText("Feed the fire: starve it and it dies,", W / 2, 186);
+    g.fillText("stuff it and it rages.", W / 2, 208);
+    g.fillStyle = COL.panel; rr(34, 404, W - 68, 190, 16); g.fill();
+    g.strokeStyle = COL.panelE; g.lineWidth = 2; rr(34, 404, W - 68, 190, 16); g.stroke();
+    g.fillStyle = COL.text; g.font = "600 15px " + FONT;
+    g.fillText("Hold the fire between 30 and 85 to score.", W / 2, 438);
+    g.fillStyle = COL.sub; g.font = "500 14px " + FONT;
+    g.fillText("Logs +18, moss -14. Carry them into the fire.", W / 2, 466);
+    g.fillText("Over 90 it flares; under 20 it gutters.", W / 2, 490);
+    g.fillStyle = COL.dim; g.font = "500 13px " + FONT;
+    g.fillText("Arrows / WASD move  ·  drag on touch", W / 2, 530);
+    g.fillText("M mute  ·  P pause  ·  R restart", W / 2, 552);
+    g.fillStyle = COL.sub; g.font = "600 13px " + FONT;
+    g.fillText("RESTART AFTER DEATH: R OR TAP", W / 2, 576);
+    g.globalAlpha = animate ? (0.65 + Math.sin(time * 3.2) * 0.35) : 1;
+    g.fillStyle = COL.flameC; g.font = "700 19px " + FONT;
+    g.fillText("Tap or press any key to begin", W / 2, 660);
+    g.globalAlpha = 1;
+    g.textAlign = "right"; g.fillStyle = COL.faint; g.font = "500 11px " + FONT;
+    g.fillText("v" + GAME_VERSION, W - 16, H - 14);
+  }
+
+  function drawPaused() {
+    g.fillStyle = "rgba(15,9,8,0.62)"; g.fillRect(0, 0, W, H);
+    g.textAlign = "center"; g.textBaseline = "alphabetic";
+    g.fillStyle = COL.text; g.font = "800 34px " + FONT; g.fillText("PAUSED", W / 2, 330);
+    g.fillStyle = COL.sub; g.font = "600 15px " + FONT; g.fillText("P or tap to resume", W / 2, 366);
+  }
+
+  function drawDead() {
+    g.fillStyle = "rgba(14,9,8,0.78)"; g.fillRect(0, 0, W, H);
+    g.fillStyle = COL.panel; rr(44, 196, W - 88, 340, 18); g.fill();
+    g.strokeStyle = COL.panelE; g.lineWidth = 2; rr(44, 196, W - 88, 340, 18); g.stroke();
+    g.textAlign = "center"; g.textBaseline = "alphabetic";
+    g.fillStyle = COL.flameO; g.font = "800 28px " + FONT; g.fillText("THE FIRE WENT OUT", W / 2, 246);
+    let cause = "It starved in the cold.";
+    if (flareTotal > 3) cause = "It flared too hot, then choked on ash.";
+    else if (gutterTotal > 4) cause = "It guttered in the dark too long.";
+    g.fillStyle = COL.sub; g.font = "500 14px " + FONT; g.fillText(cause, W / 2, 278);
+    g.fillStyle = COL.dim; g.font = "700 12px " + FONT; g.fillText("SCORE", W / 2, 322);
+    g.fillStyle = COL.text; g.font = "800 58px " + FONT; g.fillText(String(Math.floor(score)), W / 2, 384);
+    g.fillStyle = newBest ? COL.flameC : COL.sub; g.font = "700 16px " + FONT;
+    g.fillText(newBest ? "NEW BEST " + best : "BEST " + best, W / 2, 420);
+    g.fillStyle = COL.dim; g.font = "500 13px " + FONT;
+    g.fillText("Survived " + elapsed.toFixed(1) + " s", W / 2, 448);
+    g.globalAlpha = animate ? (0.65 + Math.sin(time * 3.2) * 0.35) : 1;
+    g.fillStyle = COL.flameC; g.font = "700 17px " + FONT;
+    g.fillText("R or tap to tend again", W / 2, 496);
+    g.globalAlpha = 1;
+    g.fillStyle = COL.faint; g.font = "500 11px " + FONT; g.fillText("v" + GAME_VERSION, W / 2, 566);
+  }
+
+  function render() {
+    let sx = 0, sy = 0;
+    if (animate && shake > 0) { sx = Math.sin(time * 70) * shake * 4; sy = Math.cos(time * 63) * shake * 5; }
+    g.save(); g.translate(sx, sy); drawScene(); g.restore();
+    drawHud();
+    if (state === "title") drawTitle();
+    else if (paused && state === "playing") drawPaused();
+    else if (state === "dead") drawDead();
+  }
+
+  // ---- sizing ----
+  let dpr = 1;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, DPRCAP);
+    const pw = Math.round(W * dpr), ph = Math.round(H * dpr);
+    if (cv.width !== pw) cv.width = pw;
+    if (cv.height !== ph) cv.height = ph;
+    const vw = window.innerWidth || W, vh = window.innerHeight || H;
+    const sc = Math.min(vw / W, vh / H);
+    cv.style.width = Math.round(W * sc) + "px";
+    cv.style.height = Math.round(H * sc) + "px";
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+
+  // ---- input ----
+  function toLogical(e) {
+    const r = cv.getBoundingClientRect();
+    if (!r.width || !r.height) return { x: CX, y: CY };
+    return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+  }
+  function inRect(x, y, rx, ry, rw, rh) {
+    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+  }
+  const KEYMAP = {
+    ArrowLeft: "left", a: "left", A: "left", KeyA: "left",
+    ArrowRight: "right", d: "right", D: "right", KeyD: "right",
+    ArrowUp: "up", w: "up", W: "up", KeyW: "up",
+    ArrowDown: "down", s: "down", S: "down", KeyS: "down"
+  };
+  function keyName(e) { return KEYMAP[e.key] || KEYMAP[e.code] || null; }
+
+  window.addEventListener("keydown", (e) => {
+    const k = keyName(e);
+    if (k) {
+      e.preventDefault();
+      keys[k] = true;
+      ensureAudio();
+      if (state === "title" || state === "dead") { startRun(); return; }
+      if (paused && state === "playing") { paused = false; autoPaused = false; drag.active = false; updateLive(); }
+      return;
+    }
+    if (e.key === " ") e.preventDefault();
+    const key = e.key;
+    if (key === "m" || key === "M") {
+      if (!e.repeat) { ensureAudio(); setMute(!muted); updateLive(); }
+      return;
+    }
+    if (key === "p" || key === "P") {
+      if (!e.repeat && state === "playing") {
+        paused = !paused; autoPaused = false; drag.active = false; updateLive();
+      }
+      return;
+    }
+    if (key === "r" || key === "R") { if (state === "dead") startRun(); return; }
+    if (e.repeat) return;
+    if (state === "title" || state === "dead") { startRun(); return; }
+    if (paused && state === "playing") { paused = false; autoPaused = false; ensureAudio(); updateLive(); }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    const k = keyName(e);
+    if (k) keys[k] = false;
+  });
+  // pause when the window loses focus (alt-tab, another window on top) — same contract as
+  // visibilitychange: never let the run decay unwatched. Refocus resumes via tap/any key.
+  window.addEventListener("blur", () => {
+    keys.left = keys.right = keys.up = keys.down = false;
+    drag.active = false;
+    if (state === "playing" && !paused) {
+      paused = true; autoPaused = true;
+      updateLive();
+    }
+  });
+
+  cv.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const pt = toLogical(e);
+    if (inRect(pt.x, pt.y, W - 88, 14, 34, 34)) { setMute(!muted); updateLive(); return; }
+    if (state === "title" || state === "dead") { startRun(); return; }
+    if (inRect(pt.x, pt.y, W - 48, 14, 34, 34) && state === "playing") {
+      paused = !paused; autoPaused = false; drag.active = false; updateLive();
+      return;
+    }
+    if (paused && state === "playing") {
+      paused = false; autoPaused = false; drag.active = false; updateLive();
+      return;
+    }
+    if (state === "playing") {
+      drag.active = true; drag.id = e.pointerId; drag.x = pt.x; drag.y = pt.y;
+      try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!drag.active || e.pointerId !== drag.id) return;
+    e.preventDefault();
+    const pt = toLogical(e);
+    drag.x = pt.x; drag.y = pt.y;
+  });
+  function endDrag(e) {
+    if (!drag.active) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== drag.id) return;
+    drag.active = false; drag.id = -1;
+  }
+  cv.addEventListener("pointerup", endDrag);
+  cv.addEventListener("pointercancel", endDrag);
+  cv.addEventListener("lostpointercapture", endDrag);
+  cv.addEventListener("touchstart", (e) => { e.preventDefault(); }, { passive: false });
+  cv.addEventListener("touchmove", (e) => { e.preventDefault(); }, { passive: false });
+  cv.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  // pause on hide, resume from the same frame (no catch-up)
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state === "playing" && !paused) {
+        paused = true; autoPaused = true; drag.active = false;
+        keys.left = keys.right = keys.up = keys.down = false;
+      }
+    } else {
+      if (autoPaused) { paused = false; autoPaused = false; }
+      lastTs = 0;
+      updateLive();
+    }
+  });
+
+  // ---- main loop ----
+  let lastTs = 0;
+  function frame(ts) {
+    if (!lastTs) lastTs = ts;
+    let dt = (ts - lastTs) / 1000;
+    lastTs = ts;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.05) dt = 0.05;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // ---- boot ----
+  resize();
+  reset();
+  state = "title";
+  updateLive();
+  try { cv.focus({ preventScroll: true }); } catch (e) {}
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
