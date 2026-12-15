@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="en" data-version="1.0.0">
+<head>
+<meta charset="utf-8">
+<title>STARVE OR BURN</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="description" content="Feed a dying spark without letting it burn you alive. A one-screen arcade trap.">
+<meta name="theme-color" content="#070a10">
+<meta property="og:title" content="STARVE OR BURN">
+<meta property="og:description" content="Feed a dying spark without letting it burn you alive. Eat only when the meter is low; every ember brings you closer to burning.">
+<meta property="og:type" content="website">
+<style>
+html,body{margin:0;height:100%;background:#070a10;overflow:hidden;overscroll-behavior:none}
+body{display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{display:block;width:min(100vw,calc(100vh * .75));height:min(100vh,calc(100vw * 4 / 3));background:#070a10;touch-action:none;outline:none;box-shadow:0 0 0 1px #1a2433,0 20px 70px rgba(0,0,0,.7)}
+@supports(height:100dvh){canvas{width:min(100vw,calc(100dvh * .75));height:min(100dvh,calc(100vw * 4 / 3))}}
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="640" role="application" tabindex="0" aria-label="STARVE OR BURN. You are a spark in a frozen clearing. Eat golden fuel embers to add 13 heat and one point, but heat at 100 burns you and heat at 0 freezes you. Ice embers look like fuel, appear at 35 seconds, and subtract 30 heat. Frost spikes grow in the frozen rim for 0.8 seconds and then kill on touch. At 90 seconds a whiteout ring contracts inward and kills on contact. Move with arrow keys, W A S D, or drag. P pauses, M mutes, R restarts."></canvas>
+<script>
+(() => {
+  'use strict';
+  const GAME_VERSION = '1.0.0';
+  const cv = document.getElementById('c');
+  if (!cv) return;
+  const g = cv.getContext('2d');
+  if (!g) return;
+
+  // ---- geometry, tuning, persistence ---------------------------------------------
+  const W = 480, H = 640, CX = 240, CY = 354;
+  const AX0 = 10, AY0 = 76, AX1 = 470, AY1 = 632, AW = AX1 - AX0, AH = AY1 - AY0;
+  const FX0 = 50, FY0 = 120, FX1 = 430, FY1 = 588;
+  const BX0 = 62, BX1 = 418, BY0 = 132, BY1 = 576;
+  const FUEL_ZONE_R = 100, ICE_FRINGE_R = 140, SPIKE_RING_MIN = 150, SPIKE_RING_MAX = 190;
+  const SPARK_R = 12, MOVE_SPEED = 280;
+  const HEAT_START = 55, HEAT_FUEL = 13, HEAT_ICE = 30;
+  const EAT_R_FUEL = 14, EAT_R_FUEL2 = EAT_R_FUEL * EAT_R_FUEL;
+  const EAT_R_ICE = 14, EAT_R_ICE2 = EAT_R_ICE * EAT_R_ICE;
+  const DRAIN_MIN = 6, DRAIN_MAX = 14, RAMP = 120;
+  const SPAWN_SLOW = 1.6, SPAWN_FAST = 0.9;
+  const EMBER_LIFE = 12, EMBER_SPEED_MIN = 20, EMBER_SPEED_MAX = 60, EMBER_VIS = 10;
+  const ICE_AT = 35, WHITEOUT_AT = 90, ICE_SHARE = 1 / 3, WHITEOUT_SHARE = 0.5, WHITEOUT_RATE = 1.5, ICE_FRONT_RATE = 1.5;
+  const SPIKE_SLOW = 6, SPIKE_FAST = 1.8, SPIKE_TELE = 0.8, SPIKE_LETHAL = 14, SPIKE_VIS = 17;
+  const SPIKE_KILL_R2 = (SPARK_R + SPIKE_LETHAL) * (SPARK_R + SPIKE_LETHAL);
+  const RING_SPEED = 4, TAU = Math.PI * 2;
+  const K_BEST = 'starveOrBurn.best', K_MUTE = 'starveOrBurn.mute';
+  const BTN_PAUSE = { x: 392, y: 10, w: 34, h: 34 }, BTN_MUTE = { x: 432, y: 10, w: 34, h: 34 };
+  const FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+  const F = {
+    label: '700 10px ' + FONT, tiny: '600 10px ' + FONT, score: '800 30px ' + FONT,
+    body: '500 13px ' + FONT, bold: '700 13px ' + FONT, desc: '500 12px ' + FONT,
+    banner: '800 11px ' + FONT, word: '800 10px ' + FONT, hero: '900 84px ' + FONT,
+    heroSub: '800 22px ' + FONT, mid: '900 38px ' + FONT, big: '900 54px ' + FONT,
+    btn: '800 13px ' + FONT, small: '600 11px ' + FONT, over: '800 10px ' + FONT
+  };
+
+  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  cv.width = W * DPR; cv.height = H * DPR;
+
+  let best = 0, muted = false, reduceMotion = false;
+  try {
+    const b = parseInt(localStorage.getItem(K_BEST) || '0', 10);
+    if (b > 0) best = b;
+    muted = localStorage.getItem(K_MUTE) === '1';
+  } catch (err) { /* storage may be unavailable: keep in-memory defaults */ }
+  try { reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (err) { reduceMotion = false; }
+
+  // ---- mutable state (all of it is reset by startRun) ----------------------------
+  let state = 'title';
+  let S = HEAT_START, score = 0, elapsed = 0;
+  let paused = false, autoPaused = false;
+  let deathCause = '', deathAnim = 0, newBest = false;
+  let spawnTimer = 0, spikeTimer = 0;
+  let iceBannerDone = false, whiteoutBannerDone = false;
+  let bannerText = '', bannerTime = 0, bannerMax = 1, bannerColor = '#ffb347';
+  let shake = 0, hurtFlash = 0, trailHead = 0, lastFrame = 0;
+
+  const cursor = { x: CX, y: CY };
+  const keys = { left: false, right: false, up: false, down: false };
+  const held = Object.create(null);
+  const pickups = [], spikes = [], particles = [];
+  const ptr = { down: false, id: -1, x: CX, y: CY };
+  const trail = [];
+  for (let i = 0; i < 9; i++) trail.push({ x: CX, y: CY, a: 0 });
+
+  // Static frost flecks in the rim, generated once and never touched by gameplay.
+  const specks = [];
+  let speckSeed = 20260311;
+  for (let i = 0; i < 120; i++) {
+    speckSeed = (Math.imul(speckSeed, 1664525) + 1013904223) >>> 0;
+    const x = AX0 + 6 + (speckSeed / 4294967296) * (AW - 12);
+    speckSeed = (Math.imul(speckSeed, 1664525) + 1013904223) >>> 0;
+    const y = AY0 + 6 + (speckSeed / 4294967296) * (AH - 12);
+    if (x > FX0 - 5 && x < FX1 + 5 && y > FY0 - 5 && y < FY1 + 5) continue;
+    specks.push({ x: x, y: y, r: (i % 4 === 0) ? 2 : 1, c: (i % 3 === 0) ? '#23445f' : '#173049' });
+  }
+
+  // ---- audio: the context is only ever created inside a gesture ------------------
+  let ac = null, master = null;
+  function initAudio() {
+    try {
+      if (ac) { if (ac.state === 'suspended' && ac.resume) ac.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ac = new AC(); master = ac.createGain(); master.gain.value = muted ? 0 : 0.2; master.connect(ac.destination);
+    } catch (err) { ac = null; master = null; }
+  }
+  function tone(f0, f1, dur, type, vol, delay) {
+    if (!ac || muted || !master) return;
+    try {
+      const t0 = ac.currentTime + (delay || 0), o = ac.createOscillator(), gn = ac.createGain();
+      o.type = type || 'square'; o.frequency.setValueAtTime(f0, t0);
+      if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
+      gn.gain.setValueAtTime(0.0001, t0); gn.gain.exponentialRampToValueAtTime(vol || 0.12, t0 + 0.012);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(gn); gn.connect(master); o.start(t0); o.stop(t0 + dur + 0.03);
+    } catch (err) { /* audio must never break play */ }
+  }
+  function sfx(kind) {
+    if (kind === 'fuel') { tone(520, 780, 0.09, 'square', 0.11, 0); tone(780, 1040, 0.07, 'square', 0.07, 0.055); }
+    else if (kind === 'ice') { tone(330, 96, 0.24, 'sawtooth', 0.12, 0); tone(180, 70, 0.18, 'triangle', 0.08, 0.04); }
+    else if (kind === 'start') { tone(392, 587, 0.11, 'triangle', 0.11, 0); tone(587, 784, 0.1, 'triangle', 0.08, 0.09); }
+    else if (kind === 'alert') { tone(660, 660, 0.11, 'square', 0.07, 0); tone(494, 494, 0.15, 'square', 0.07, 0.14); }
+    else if (kind === 'whiteout') { tone(90, 42, 1.1, 'sawtooth', 0.1, 0); tone(140, 60, 0.9, 'triangle', 0.07, 0.12); }
+    else if (kind === 'ting') { tone(1180, 900, 0.045, 'square', 0.035, 0); }
+    else if (kind === 'burn') { tone(180, 40, 0.7, 'sawtooth', 0.14, 0); tone(90, 28, 0.5, 'square', 0.09, 0.08); }
+    else if (kind === 'freeze') { tone(520, 130, 0.65, 'triangle', 0.12, 0); tone(760, 250, 0.35, 'sine', 0.07, 0.1); }
+    else if (kind === 'death') { tone(220, 48, 0.55, 'sawtooth', 0.13, 0); tone(140, 36, 0.45, 'square', 0.09, 0.09); }
+    else if (kind === 'mute') { tone(440, 660, 0.06, 'triangle', 0.07, 0); }
+  }
+  function toggleMute() {
+    muted = !muted;
+    try { localStorage.setItem(K_MUTE, muted ? '1' : '0'); } catch (err) {}
+    if (master) { try { master.gain.value = muted ? 0 : 0.2; } catch (err) {} }
+    if (!muted) { initAudio(); sfx('mute'); }
+  }
+
+  // ---- helpers -------------------------------------------------------------------
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function fmtTime(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return m + ':' + (s < 10 ? '0' : '') + s; }
+  function drainAt(t) { return DRAIN_MIN + (DRAIN_MAX - DRAIN_MIN) * Math.min(t, RAMP) / RAMP; }
+  function emberInterval(t) {
+    let iv = SPAWN_SLOW + (SPAWN_FAST - SPAWN_SLOW) * Math.min(t, RAMP) / RAMP;
+    // The ice front (t=35) adds a second kind and speeds the whole stream up, so fuel keeps
+    // arriving at its old rate while ice gets mixed in. The whiteout (t=90) floods on top of that.
+    if (t >= ICE_AT) iv /= ICE_FRONT_RATE;
+    if (t >= WHITEOUT_AT) iv /= WHITEOUT_RATE;
+    return iv;
+  }
+  function spikeInterval(t) { return SPIKE_SLOW + (SPIKE_FAST - SPIKE_SLOW) * Math.min(t, RAMP) / RAMP; }
+  function ringAt(t) { return t > WHITEOUT_AT ? (t - WHITEOUT_AT) * RING_SPEED : 0; }
+  function insideRing(x, y, r) { return x >= AX0 + r && x <= AX1 - r && y >= AY0 + r && y <= AY1 - r; }
+  function inRect(x, y, r) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+  function setBanner(text, color, secs) { bannerText = text; bannerColor = color; bannerTime = secs; bannerMax = secs; }
+  function txt(s, x, y, font, color, align, base) {
+    g.font = font; g.fillStyle = color; g.textAlign = align || 'left'; g.textBaseline = base || 'alphabetic';
+    g.fillText(s, x, y);
+  }
+  function rect(x, y, w, h, color) { g.fillStyle = color; g.fillRect(x, y, w, h); }
+  function ringStroke(x, y, r, color, wdt) { g.strokeStyle = color; g.lineWidth = wdt; g.beginPath(); g.arc(x, y, r, 0, TAU); g.stroke(); }
+
+  // ---- particles and bursts ------------------------------------------------------
+  function burst(x, y, color, n, power) {
+    if (reduceMotion) { n = Math.ceil(n / 2); power *= 0.6; }
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * TAU, sp = power * (0.3 + Math.random() * 0.8);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.32 + Math.random() * 0.38, max: 0.7, size: 1.6 + Math.random() * 2.4, color: color });
+    }
+    if (particles.length > 110) particles.splice(0, particles.length - 110);
+  }
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles[i] = particles[particles.length - 1]; particles.pop(); continue; }
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= (1 - 2.2 * dt); p.vy *= (1 - 2.2 * dt);
+    }
+  }
+
+  // ---- spawning ------------------------------------------------------------------
+  function spawnEmber() {
+    if (pickups.length >= 40) return;
+    const ring = ringAt(elapsed);
+    let type = 'log';
+    if (elapsed >= ICE_AT) {
+      const share = elapsed >= WHITEOUT_AT ? WHITEOUT_SHARE : ICE_SHARE;
+      if (Math.random() < share) type = 'ice';
+    }
+    // zone 0: fuel in the round thaw. zone 1: ice circling the frost line before the whiteout.
+    // zone 2: once the whiteout begins, ice floods wherever the ring still leaves room.
+    const zone = type === 'log' ? 0 : (ring > 0 ? 2 : 1);
+    let x0 = BX0, x1 = BX1, y0 = BY0, y1 = BY1;
+    if (ring > 0) {
+      x0 = Math.max(x0, AX0 + ring + 14); x1 = Math.min(x1, AX1 - ring - 14);
+      y0 = Math.max(y0, AY0 + ring + 14); y1 = Math.min(y1, AY1 - ring - 14);
+      if (x1 < x0 || y1 < y0) return;
+    }
+    let x = CX, y = CY, ok = false;
+    for (let tries = 0; tries < 36; tries++) {
+      if (zone === 0) {
+        const a = Math.random() * TAU, rad = Math.sqrt(Math.random()) * FUEL_ZONE_R;
+        x = CX + Math.cos(a) * rad; y = CY + Math.sin(a) * rad;
+        if (ring > 0 && (x < x0 || x > x1 || y < y0 || y > y1)) continue;
+      } else {
+        x = x0 + Math.random() * (x1 - x0); y = y0 + Math.random() * (y1 - y0);
+        if (zone === 1) { const fx = x - CX, fy = y - CY; if (fx * fx + fy * fy < ICE_FRINGE_R * ICE_FRINGE_R) continue; }
+      }
+      const px = x - cursor.x, py = y - cursor.y;
+      if (px * px + py * py < 54 * 54 && tries < 28) continue;
+      let clear = true;
+      for (let j = 0; j < pickups.length; j++) {
+        const q = pickups[j], qx = x - q.x, qy = y - q.y, d2 = qx * qx + qy * qy;
+        if (d2 < 20 * 20) { clear = false; break; }
+        if (q.type !== type && d2 < 28 * 28) { clear = false; break; }
+      }
+      if (clear && zone !== 0) {
+        for (let j = 0; j < spikes.length; j++) {
+          const sx = x - spikes[j].x, sy = y - spikes[j].y;
+          if (sx * sx + sy * sy < 24 * 24) { clear = false; break; }
+        }
+      }
+      if (clear) { ok = true; break; }
+    }
+    if (!ok) return;
+    const a = Math.random() * TAU, sp = EMBER_SPEED_MIN + Math.random() * (EMBER_SPEED_MAX - EMBER_SPEED_MIN);
+    pickups.push({ type: type, x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, age: 0, life: EMBER_LIFE, zone: zone });
+  }
+  function bounceRect(p) {
+    if (p.x < BX0) { p.x = BX0; p.vx = Math.abs(p.vx); } else if (p.x > BX1) { p.x = BX1; p.vx = -Math.abs(p.vx); }
+    if (p.y < BY0) { p.y = BY0; p.vy = Math.abs(p.vy); } else if (p.y > BY1) { p.y = BY1; p.vy = -Math.abs(p.vy); }
+  }
+  function bounceInside(p, cx, cy, R) {
+    const dx = p.x - cx, dy = p.y - cy, d2 = dx * dx + dy * dy;
+    if (d2 <= R * R) return;
+    const d = Math.sqrt(d2) || 1, nx = dx / d, ny = dy / d, vn = p.vx * nx + p.vy * ny;
+    if (vn > 0) { p.vx -= 2 * vn * nx; p.vy -= 2 * vn * ny; }
+    p.x = cx + nx * R; p.y = cy + ny * R;
+  }
+  function bounceOutside(p, cx, cy, R) {
+    const dx = p.x - cx, dy = p.y - cy, d2 = dx * dx + dy * dy;
+    if (d2 >= R * R) return;
+    const d = Math.sqrt(d2), nx = d > 0.001 ? dx / d : 0, ny = d > 0.001 ? dy / d : -1, vn = p.vx * nx + p.vy * ny;
+    if (vn < 0) { p.vx -= 2 * vn * nx; p.vy -= 2 * vn * ny; }
+    p.x = cx + nx * R; p.y = cy + ny * R;
+  }
+  function spawnSpike() {
+    // Spikes fill a jagged ring outside the frost line (radius 150-190). The thaw (radius 100)
+    // and the careful player's feeding rhythm stay clear of it; wandering out to grab ice does not.
+    let x = 0, y = 0, ok = false;
+    for (let tries = 0; tries < 40 && !ok; tries++) {
+      const a = Math.random() * TAU, rad = SPIKE_RING_MIN + Math.random() * (SPIKE_RING_MAX - SPIKE_RING_MIN);
+      x = CX + Math.cos(a) * rad; y = CY + Math.sin(a) * rad;
+      if (x < FX0 + 10 || x > FX1 - 10 || y < FY0 + 10 || y > FY1 - 10) continue;
+      ok = true;
+      const px = x - cursor.x, py = y - cursor.y;
+      if (px * px + py * py < 50 * 50) { ok = false; continue; }
+      for (let j = 0; j < spikes.length; j++) {
+        const dx = x - spikes[j].x, dy = y - spikes[j].y;
+        if (dx * dx + dy * dy < 28 * 28) { ok = false; break; }
+      }
+    }
+    if (ok) spikes.push({ x: x, y: y, age: 0, rot: Math.random() * TAU });
+  }
+
+  // ---- run lifecycle -------------------------------------------------------------
+  function clearHeld() { for (const k in held) delete held[k]; keys.left = keys.right = keys.up = keys.down = false; }
+  function startRun() {
+    state = 'playing'; paused = false; autoPaused = false;
+    S = HEAT_START; score = 0; elapsed = 0; deathCause = ''; deathAnim = 0; newBest = false;
+    spawnTimer = 0; spikeTimer = 0.4; iceBannerDone = false; whiteoutBannerDone = false;
+    bannerText = ''; bannerTime = 0; bannerMax = 1; bannerColor = '#ffb347';
+    shake = 0; hurtFlash = 0; trailHead = 0; lastFrame = 0;
+    cursor.x = CX; cursor.y = CY;
+    pickups.length = 0; spikes.length = 0; particles.length = 0;
+    for (let i = 0; i < trail.length; i++) { trail[i].x = CX; trail[i].y = CY; trail[i].a = 0; }
+    ptr.down = false; ptr.id = -1; ptr.x = CX; ptr.y = CY;
+    clearHeld();
+    setBanner('FEED WHEN LOW — 100 BURNS', '#ffb347', 2.6);
+    initAudio(); sfx('start');
+  }
+  function die(cause) {
+    if (state !== 'playing') return;
+    state = 'dead'; deathCause = cause; deathAnim = 0; paused = false; autoPaused = false;
+    ptr.down = false; clearHeld();
+    if (!reduceMotion) shake = (cause === 'spiked' || cause === 'whiteout') ? 7 : 5;
+    if (score > best) { best = score; newBest = true; try { localStorage.setItem(K_BEST, String(best)); } catch (err) {} }
+    const col = cause === 'burned' ? '#ff8a3a' : (cause === 'frozen' ? '#7fd6ff' : '#cfefff');
+    burst(cursor.x, cursor.y, col, 26, cause === 'burned' ? 230 : 170);
+    sfx(cause === 'burned' ? 'burn' : (cause === 'frozen' ? 'freeze' : 'death'));
+  }
+  function togglePause() {
+    if (state !== 'playing') return;
+    paused = !paused; ptr.down = false; lastFrame = 0;
+    if (!paused) initAudio();
+  }
+
+  // ---- update: the whole simulation lives here -----------------------------------
+  function update(dt) {
+    if (state === 'dead') {
+      deathAnim += dt;
+      if (shake > 0) shake = Math.max(0, shake - dt * 30);
+      if (hurtFlash > 0) hurtFlash = Math.max(0, hurtFlash - dt * 2.4);
+      updateParticles(dt);
+      return;
+    }
+    if (state !== 'playing' || paused || !(dt > 0)) return;
+    if (dt > 0.05) dt = 0.05;
+    elapsed += dt;
+    const t = elapsed;
+    if (bannerTime > 0) bannerTime -= dt;
+    if (!iceBannerDone && t >= ICE_AT) {
+      iceBannerDone = true; setBanner('ICE IN THE FIELD — IT BURNS COLD', '#7fd6ff', 3.1); sfx('alert');
+    }
+    if (!whiteoutBannerDone && t >= WHITEOUT_AT) {
+      whiteoutBannerDone = true; setBanner('WHITEOUT — THE FROST IS CLOSING IN', '#e6fbff', 3.2); sfx('whiteout');
+    }
+
+    // 1. the fire eats itself
+    S -= drainAt(t) * dt;
+    if (S <= 0) { die('frozen'); return; }
+
+    // 2. move: instant velocity, normalised diagonals; pointer steers at full speed
+    let dx = 0, dy = 0;
+    if (keys.left) dx -= 1;
+    if (keys.right) dx += 1;
+    if (keys.up) dy -= 1;
+    if (keys.down) dy += 1;
+    if (dx !== 0 || dy !== 0) {
+      const len = Math.hypot(dx, dy);
+      cursor.x += (dx / len) * MOVE_SPEED * dt; cursor.y += (dy / len) * MOVE_SPEED * dt;
+    } else if (ptr.down) {
+      const tx = ptr.x - cursor.x, ty = ptr.y - cursor.y, len = Math.hypot(tx, ty);
+      if (len > 1.5) { const step = Math.min(len, MOVE_SPEED * dt); cursor.x += (tx / len) * step; cursor.y += (ty / len) * step; }
+    }
+    cursor.x = clamp(cursor.x, AX0 + SPARK_R, AX1 - SPARK_R);
+    cursor.y = clamp(cursor.y, AY0 + SPARK_R, AY1 - SPARK_R);
+
+    // 3. whiteout ring: lethal boundary, and it consumes embers it overtakes
+    const ring = ringAt(t);
+    if (ring > 0) {
+      if (!insideRing(cursor.x, cursor.y, ring)) { die('whiteout'); return; }
+      for (let i = pickups.length - 1; i >= 0; i--) {
+        const p = pickups[i];
+        if (!insideRing(p.x, p.y, ring)) { burst(p.x, p.y, '#9fe2fb', 3, 70); pickups.splice(i, 1); }
+      }
+    }
+
+    // 4. embers drift, bounce, expire, and get eaten
+    for (let i = pickups.length - 1; i >= 0; i--) {
+      const p = pickups[i];
+      p.age += dt; p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.zone === 0) bounceInside(p, CX, CY, FUEL_ZONE_R);
+      else if (p.zone === 1) { bounceRect(p); bounceOutside(p, CX, CY, ICE_FRINGE_R); }
+      else bounceRect(p);
+      if (p.age >= p.life) { pickups.splice(i, 1); continue; }
+      const ex = cursor.x - p.x, ey = cursor.y - p.y, rr = p.type === 'log' ? EAT_R_FUEL2 : EAT_R_ICE2;
+      if (ex * ex + ey * ey >= rr) continue;
+      pickups.splice(i, 1);
+      if (p.type === 'log') {
+        S += HEAT_FUEL; score += 1; burst(p.x, p.y, '#ffb347', 9, 120); sfx('fuel');
+        if (S >= 100) { die('burned'); return; }
+      } else {
+        S -= HEAT_ICE; hurtFlash = 0.55; if (!reduceMotion) shake = Math.max(shake, 3.5);
+        burst(p.x, p.y, '#7fd6ff', 9, 130); sfx('ice');
+        if (S <= 0) { die('frozen'); return; }
+      }
+    }
+
+    // 5. frost spikes telegraph, then turn lethal
+    for (let i = 0; i < spikes.length; i++) {
+      const sp = spikes[i];
+      if (sp.age < SPIKE_TELE) { sp.age += dt; if (sp.age >= SPIKE_TELE) sfx('ting'); }
+      else {
+        const sx = cursor.x - sp.x, sy = cursor.y - sp.y;
+        if (sx * sx + sy * sy < SPIKE_KILL_R2) { die('spiked'); return; }
+      }
+    }
+    spikeTimer -= dt;
+    if (spikeTimer <= 0) { spawnSpike(); spikeTimer += spikeInterval(t); }
+
+    // 6. fuel keeps arriving faster; at 35s some of it is ice; at 90s ice floods the ring
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawnEmber(); spawnTimer += emberInterval(t); }
+
+    // 7. cosmetic timers
+    if (shake > 0) shake = Math.max(0, shake - dt * 30);
+    if (hurtFlash > 0) hurtFlash = Math.max(0, hurtFlash - dt * 2.4);
+    for (let i = 0; i < trail.length; i++) if (trail[i].a > 0) trail[i].a = Math.max(0, trail[i].a - dt * 3.2);
+    const tr = trail[trailHead]; tr.x = cursor.x; tr.y = cursor.y; tr.a = 1; trailHead = (trailHead + 1) % trail.length;
+    updateParticles(dt);
+  }
+
+  // ---- drawing: shapes -----------------------------------------------------------
+  function drawEmberAt(x, y, type, age, alpha, scale) {
+    const fuel = type === 'log', main = fuel ? '#ffb347' : '#58c9ff', core = fuel ? '#fff3d0' : '#eefcff';
+    g.save(); g.translate(x, y); g.fillStyle = main;
+    g.globalAlpha = alpha * 0.10; g.beginPath(); g.arc(0, 0, 21 * scale, 0, TAU); g.fill();
+    g.globalAlpha = alpha * 0.18; g.beginPath(); g.arc(0, 0, 14 * scale, 0, TAU); g.fill();
+    g.globalAlpha = alpha; g.rotate(age * 0.9 + 0.4);
+    g.beginPath(); g.moveTo(0, -EMBER_VIS * scale); g.lineTo(7.5 * scale, 0); g.lineTo(0, EMBER_VIS * scale); g.lineTo(-7.5 * scale, 0); g.closePath();
+    g.fillStyle = core; g.fill(); g.lineWidth = 2.2; g.strokeStyle = main; g.stroke();
+    g.beginPath(); g.moveTo(0, -5.4 * scale); g.lineTo(3.4 * scale, 0); g.lineTo(0, 5.4 * scale); g.lineTo(-3.4 * scale, 0); g.closePath();
+    g.fillStyle = main; g.fill(); g.restore();
+  }
+  function spikePath(ox, oy) {
+    g.beginPath();
+    for (let i = 0; i < 14; i++) {
+      const r = (i % 2 === 0) ? SPIKE_VIS : SPIKE_VIS * 0.44, a = -Math.PI / 2 + i * Math.PI / 7 + 0.15;
+      const px = ox + Math.cos(a) * r, py = oy + Math.sin(a) * r;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath();
+  }
+  function drawSpikeAt(x, y, rot, scale) {
+    g.save(); g.translate(x, y); g.rotate(rot); g.scale(scale, scale);
+    g.fillStyle = '#07111c'; spikePath(1.5, 3); g.fill();
+    g.fillStyle = '#9fe2fb'; spikePath(0, 0); g.fill();
+    g.strokeStyle = '#e9fcff'; g.lineWidth = 1.6; g.stroke();
+    g.fillStyle = '#eefcff'; g.beginPath(); g.moveTo(0, -5.5); g.lineTo(4.5, 0); g.lineTo(0, 5.5); g.lineTo(-4.5, 0); g.closePath(); g.fill();
+    g.restore();
+  }
+  function drawSpike(sp) {
+    const lethal = sp.age >= SPIKE_TELE, grow = Math.min(1, sp.age / SPIKE_TELE);
+    if (!lethal) {
+      g.save(); g.translate(sp.x, sp.y); g.rotate(sp.age * 2.2);
+      g.globalAlpha = 0.5 + 0.32 * Math.sin(sp.age * 22); g.strokeStyle = '#8fe0ff'; g.lineWidth = 1.6; g.setLineDash([4, 4]);
+      g.beginPath(); g.arc(0, 0, SPIKE_VIS + 3, 0, TAU); g.stroke(); g.restore();
+    }
+    drawSpikeAt(sp.x, sp.y, sp.rot, lethal ? 1 : (0.2 + 0.8 * grow));
+  }
+  function drawSpark() {
+    if (!reduceMotion) {
+      for (let i = 0; i < trail.length; i++) {
+        const tr = trail[i];
+        if (tr.a <= 0.02) continue;
+        g.globalAlpha = tr.a * 0.2; g.fillStyle = '#ff8f2e'; g.beginPath(); g.arc(tr.x, tr.y, 7 * tr.a, 0, TAU); g.fill();
+      }
+      g.globalAlpha = 1;
+    }
+    const hot = S >= 80, cold = S <= 25;
+    const main = cold ? '#63cfff' : (hot ? '#ff5a36' : '#ff9a2e'), core = cold ? '#e8fbff' : '#fff3cf';
+    const pulse = reduceMotion ? 1 : 0.9 + 0.1 * Math.sin(elapsed * (hot ? 16 : 8));
+    g.save(); g.translate(cursor.x, cursor.y); g.fillStyle = main;
+    g.globalAlpha = 0.09 * pulse; g.beginPath(); g.arc(0, 0, 36, 0, TAU); g.fill();
+    g.globalAlpha = 0.16 * pulse; g.beginPath(); g.arc(0, 0, 25, 0, TAU); g.fill();
+    g.globalAlpha = 0.28 * pulse; g.beginPath(); g.arc(0, 0, 18, 0, TAU); g.fill();
+    g.globalAlpha = 1; g.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4 - Math.PI / 2 + (reduceMotion ? 0 : elapsed * 0.35), r = (i % 2 === 0) ? 16.5 : 8;
+      const px = Math.cos(a) * r, py = Math.sin(a) * r;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath(); g.fillStyle = core; g.fill(); g.strokeStyle = main; g.lineWidth = 2.2; g.lineJoin = 'round'; g.stroke();
+    g.fillStyle = main; g.beginPath(); g.arc(0, 0, 6.2, 0, TAU); g.fill();
+    g.fillStyle = '#ffffff'; g.beginPath(); g.arc(0, 0, 2.8, 0, TAU); g.fill();
+    g.restore();
+  }
+  function drawPickup(p) {
+    let alpha = 1;
+    if (p.life - p.age < 2) alpha = 0.55 + 0.45 * Math.abs(Math.sin(p.age * 11));
+    drawEmberAt(p.x, p.y, p.type, p.age, alpha, 1);
+  }
+  function drawParticles() {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      g.globalAlpha = clamp(p.life / p.max * 1.6, 0, 1); g.fillStyle = p.color; g.beginPath(); g.arc(p.x, p.y, p.size, 0, TAU); g.fill();
+    }
+    g.globalAlpha = 1;
+  }
+  function drawSnow() {
+    const n = reduceMotion ? 10 : 26;
+    g.strokeStyle = '#cfeeff'; g.fillStyle = '#cfeeff'; g.lineWidth = 1.2;
+    for (let i = 0; i < n; i++) {
+      const h1 = Math.abs(Math.sin(i * 12.9898 + 1.3) * 43758.5453) % 1, h2 = Math.abs(Math.sin(i * 78.233 + 4.1) * 12543.231) % 1;
+      const yy = AY0 + 8 + ((h1 * (AH - 16) + elapsed * (50 + h2 * 110)) % (AH - 16));
+      const xx = AX0 + 8 + ((h2 * (AW - 16) + elapsed * 18 + (yy - AY0) * 0.2) % (AW - 16));
+      g.globalAlpha = 0.2 + h1 * 0.32;
+      if (reduceMotion) { g.beginPath(); g.arc(xx, yy, 1.4, 0, TAU); g.fill(); }
+      else { g.beginPath(); g.moveTo(xx, yy); g.lineTo(xx + 5, yy + 11); g.stroke(); }
+    }
+    g.globalAlpha = 1;
+  }
+
+  // ---- drawing: board, ring, HUD, banners ----------------------------------------
+  function drawBoard() {
+    rect(0, 0, W, H, '#070a10');
+    rect(AX0, AY0, AW, AH, '#091420');
+    for (let i = 0; i < specks.length; i++) { const s = specks[i]; rect(s.x, s.y, s.r, s.r, s.c); }
+    g.strokeStyle = '#1d3046'; g.lineWidth = 2; g.strokeRect(AX0 + 1, AY0 + 1, AW - 2, AH - 2);
+    // the clearing: a round thaw where fuel drifts, ringed by the frost line that turns ice away
+    rect(FX0, FY0, FX1 - FX0, FY1 - FY0, '#0d141d');
+    g.save(); g.strokeStyle = '#1c354b'; g.lineWidth = 1; g.setLineDash([5, 7]);
+    g.beginPath(); g.arc(CX, CY, ICE_FRINGE_R, 0, TAU); g.stroke(); g.restore();
+    g.fillStyle = '#19140e'; g.beginPath(); g.arc(CX, CY, FUEL_ZONE_R + 12, 0, TAU); g.fill();
+    ringStroke(CX, CY, FUEL_ZONE_R + 12, '#4a3520', 1.5);
+    ringStroke(CX, CY, 76, '#221a12', 2);
+    ringStroke(CX, CY, 40, '#221a12', 2);
+    g.fillStyle = '#221a12'; g.beginPath(); g.moveTo(CX, CY - 15); g.lineTo(CX + 11, CY); g.lineTo(CX, CY + 15); g.lineTo(CX - 11, CY); g.closePath(); g.fill();
+    g.strokeStyle = '#2d3f53'; g.lineWidth = 1.5; g.strokeRect(FX0 + 0.75, FY0 + 0.75, FX1 - FX0 - 1.5, FY1 - FY0 - 1.5);
+    g.strokeStyle = '#46617c'; g.lineWidth = 2;
+    const cn = 14;
+    for (let c = 0; c < 4; c++) {
+      const cx = c % 2 === 0 ? FX0 : FX1, cy = c < 2 ? FY0 : FY1, sx = c % 2 === 0 ? 1 : -1, sy = c < 2 ? 1 : -1;
+      g.beginPath(); g.moveTo(cx + sx * cn, cy + sy); g.lineTo(cx + sx, cy + sy); g.lineTo(cx + sx, cy + sy * cn); g.stroke();
+    }
+  }
+  function drawRingFill(ring, t) {
+    if (ring <= 0) return;
+    rect(AX0, AY0, AW, AH, 'rgba(55,150,205,0.07)');
+    const l = AX0 + ring, rr = AX1 - ring, tt = AY0 + ring, bb = AY1 - ring;
+    const lw = clamp(rr - l, 0, AW), lh = clamp(bb - tt, 0, AH), pulse = reduceMotion ? 1 : 0.85 + 0.15 * Math.sin(t * 5.5);
+    g.fillStyle = '#5dbde8';
+    g.globalAlpha = pulse * 0.26;
+    g.fillRect(AX0, AY0, AW, Math.min(ring, AH)); g.fillRect(AX0, bb, AW, AH - clamp(ring + lh, 0, AH));
+    g.fillRect(AX0, tt, Math.min(ring, AW), lh); g.fillRect(rr, tt, AW - clamp(ring + lw, 0, AW), lh);
+    g.globalAlpha = pulse * 0.22; g.fillStyle = '#c8efff';
+    const lip = Math.min(12, ring), lipx = Math.min(lip, lw), lipy = Math.min(lip, lh);
+    g.fillRect(l, tt, lipx, lh); g.fillRect(rr - lipx, tt, lipx, lh); g.fillRect(l, tt, lw, lipy); g.fillRect(l, bb - lipy, lw, lipy);
+    g.globalAlpha = 1;
+  }
+  function drawRingEdge(ring, t) {
+    if (ring <= 0) return;
+    const l = AX0 + ring, rr = AX1 - ring, tt = AY0 + ring, bb = AY1 - ring;
+    const lw = clamp(rr - l, 0, AW), lh = clamp(bb - tt, 0, AH), pulse = reduceMotion ? 1 : 0.8 + 0.2 * Math.sin(t * 6.2);
+    g.save();
+    g.globalAlpha = 0.35 * pulse; g.strokeStyle = '#9fe2fb'; g.lineWidth = 10; g.strokeRect(l, tt, lw, lh);
+    g.globalAlpha = pulse; g.strokeStyle = '#e8fcff'; g.lineWidth = 2.5; g.strokeRect(l, tt, lw, lh);
+    g.globalAlpha = 1; g.strokeStyle = '#dff8ff'; g.lineWidth = 2;
+    for (let x = l + 17; x < rr - 8; x += 34) { g.beginPath(); g.moveTo(x, tt + 1); g.lineTo(x, tt + 8); g.moveTo(x, bb - 1); g.lineTo(x, bb - 8); g.stroke(); }
+    for (let y = tt + 17; y < bb - 8; y += 34) { g.beginPath(); g.moveTo(l + 1, y); g.lineTo(l + 8, y); g.moveTo(rr - 1, y); g.lineTo(rr - 8, y); g.stroke(); }
+    g.restore();
+  }
+  function drawMuteButton() {
+    const r = BTN_MUTE, cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    rect(r.x, r.y, r.w, r.h, '#111a27'); g.strokeStyle = '#2a3b52'; g.lineWidth = 1; g.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    g.fillStyle = '#d6e2ef';
+    g.beginPath(); g.moveTo(cx - 9, cy - 4); g.lineTo(cx - 4, cy - 4); g.lineTo(cx + 2, cy - 9); g.lineTo(cx + 2, cy + 9); g.lineTo(cx - 4, cy + 4); g.lineTo(cx - 9, cy + 4); g.closePath(); g.fill();
+    g.save(); g.strokeStyle = muted ? '#ff6b4a' : '#d6e2ef'; g.lineWidth = 1.8; g.lineCap = 'round';
+    if (muted) { g.beginPath(); g.moveTo(cx + 6, cy - 5); g.lineTo(cx + 14, cy + 5); g.moveTo(cx + 14, cy - 5); g.lineTo(cx + 6, cy + 5); g.stroke(); }
+    else { g.beginPath(); g.arc(cx + 3, cy, 5, -0.75, 0.75); g.stroke(); g.beginPath(); g.arc(cx + 3, cy, 9, -0.7, 0.7); g.stroke(); }
+    g.restore();
+  }
+  function drawPauseButton() {
+    const r = BTN_PAUSE, cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    rect(r.x, r.y, r.w, r.h, '#111a27'); g.strokeStyle = '#2a3b52'; g.lineWidth = 1; g.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    g.fillStyle = '#d6e2ef';
+    if (paused) { g.beginPath(); g.moveTo(cx - 4, cy - 8); g.lineTo(cx + 7, cy); g.lineTo(cx - 4, cy + 8); g.closePath(); g.fill(); }
+    else { g.fillRect(cx - 6, cy - 8, 4, 16); g.fillRect(cx + 2, cy - 8, 4, 16); }
+  }
+  function drawHUD(t) {
+    rect(0, 0, W, 74, '#0a0e15'); rect(0, 72, W, 1, '#1b2838');
+    txt('SCORE', 16, 16, F.label, '#73859c', 'left', 'middle');
+    txt(String(score), 16, 41, F.score, '#f5efe4', 'left', 'middle');
+    txt('BEST ' + (best > 0 ? String(best) : '—'), 16, 62, F.tiny, '#73859c', 'left', 'middle');
+    txt('TIME ' + fmtTime(t), 76, 62, F.tiny, '#73859c', 'left', 'middle');
+    const hx = 142, hw = 244, hy = 25, hh = 18, hs = clamp(S, 0, 100);
+    const zoneCol = S <= 25 ? '#4cc9ff' : (S >= 80 ? '#ff5a36' : '#ffb347');
+    const zoneTxt = S <= 25 ? 'FREEZING' : (S >= 80 ? 'OVERHEATING' : 'STABLE');
+    txt('HEAT', hx, 16, F.label, '#73859c', 'left', 'middle');
+    txt(String(Math.round(hs)), hx + hw, 16, F.label, zoneCol, 'right', 'middle');
+    rect(hx, hy, hw, hh, '#273850'); rect(hx + 1, hy + 1, hw - 2, hh - 2, '#0e1520');
+    rect(hx + 1, hy + 1, Math.round((hw - 2) * 0.25), hh - 2, '#0d2a3d');
+    rect(hx + 1 + Math.round((hw - 2) * 0.8), hy + 1, (hw - 2) - Math.round((hw - 2) * 0.8), hh - 2, '#36140f');
+    const fillW = Math.round((hw - 2) * hs / 100);
+    if (fillW > 0) { rect(hx + 1, hy + 1, fillW, hh - 2, zoneCol); if (fillW > 2) rect(hx + 1 + fillW - 2, hy + 1, 2, hh - 2, '#fff2dc'); }
+    rect(hx + 1 + Math.round((hw - 2) * 0.25), hy, 1, hh, '#4b6079');
+    rect(hx + 1 + Math.round((hw - 2) * 0.8), hy, 1, hh, '#4b6079');
+    txt('FREEZE', hx, 62, F.word, '#4b9bc8', 'left', 'middle');
+    txt(zoneTxt, hx + hw / 2, 62, F.word, zoneCol, 'center', 'middle');
+    txt('BURN', hx + hw, 62, F.word, '#d95b3a', 'right', 'middle');
+    drawPauseButton(); drawMuteButton();
+  }
+  function drawBanner() {
+    if (bannerTime <= 0 || bannerText === '') return;
+    const a = clamp(Math.min(1, bannerTime * 4) * Math.min(1, (bannerMax - bannerTime) * 8 + 0.15), 0, 1);
+    g.save(); g.globalAlpha = a; g.font = F.banner;
+    const bw = g.measureText(bannerText).width + 34, bx = Math.round((W - bw) / 2), by = 88;
+    rect(bx, by, bw, 28, '#0c141f'); g.strokeStyle = bannerColor; g.lineWidth = 1; g.strokeRect(bx + 0.5, by + 0.5, bw - 1, 27);
+    rect(bx, by, 4, 28, bannerColor);
+    txt(bannerText, W / 2 + 2, by + 14.5, F.banner, bannerColor, 'center', 'middle');
+    g.restore();
+  }
+  function drawWorld(t) {
+    drawBoard();
+    for (let i = 0; i < spikes.length; i++) drawSpike(spikes[i]);
+    const ring = ringAt(t);
+    drawRingFill(ring, t);
+    if (ring > 0) drawSnow();
+    for (let i = 0; i < pickups.length; i++) drawPickup(pickups[i]);
+    drawRingEdge(ring, t); drawParticles(); drawSpark(); drawHUD(t); drawBanner();
+    if (!reduceMotion && hurtFlash > 0) {
+      g.globalAlpha = clamp(hurtFlash, 0, 0.4) * 0.5; g.strokeStyle = '#6fd6ff'; g.lineWidth = 16; g.strokeRect(AX0 + 8, AY0 + 8, AW - 16, AH - 16); g.globalAlpha = 1;
+    }
+  }
+
+  // ---- drawing: title, pause, death ----------------------------------------------
+  function drawTitle() {
+    rect(0, 0, W, H, '#070a10'); rect(0, 0, W, 8, '#0c131d'); rect(0, H - 8, W, 8, '#0c131d');
+    g.fillStyle = '#0d1a28';
+    g.beginPath(); g.moveTo(0, 64); g.lineTo(56, 0); g.lineTo(74, 0); g.lineTo(0, 92); g.closePath(); g.fill();
+    g.beginPath(); g.moveTo(W, 92); g.lineTo(W, 64); g.lineTo(424, 0); g.lineTo(406, 0); g.closePath(); g.fill();
+    rect(54, 86, 34, 2, '#1a2f45'); rect(392, 86, 34, 2, '#1a2f45');
+    g.fillStyle = '#ff8a3a'; g.beginPath(); g.arc(47, 87, 3, 0, TAU); g.fill();
+    g.fillStyle = '#6fd3ff'; g.beginPath(); g.arc(433, 87, 3, 0, TAU); g.fill();
+    txt('A ONE-SCREEN ARCADE TRAP', W / 2, 40, F.over, '#62768d', 'center', 'middle');
+    txt('STARVE', W / 2 + 4, 130, F.hero, '#16283a', 'center', 'middle');
+    txt('STARVE', W / 2, 126, F.hero, '#f5efe4', 'center', 'middle');
+    txt('OR', W / 2, 177, F.heroSub, '#73879e', 'center', 'middle');
+    txt('BURN', W / 2 + 4, 236, F.hero, '#5c2410', 'center', 'middle');
+    txt('BURN', W / 2, 232, F.hero, '#ff8a3a', 'center', 'middle');
+    txt('Feed the spark. Do not let it consume you.', W / 2, 281, F.body, '#b9c6d6', 'center', 'middle');
+    const px = 50, py = 296, pw = 380, ph = 180, ix = 80, tx = 104;
+    rect(px, py, pw, ph, '#0c121c'); g.strokeStyle = '#223247'; g.lineWidth = 1; g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+    drawEmberAt(ix, 318, 'log', 0.3, 1, 0.86);
+    txt('FUEL', tx, 318, F.bold, '#ffc66b', 'left', 'middle'); txt('+13 heat, +1 point', tx + 46, 318, F.desc, '#cfd9e4', 'left', 'middle');
+    drawEmberAt(ix, 350, 'ice', 0.3, 1, 0.86);
+    txt('ICE', tx, 350, F.bold, '#74d4ff', 'left', 'middle'); txt('-30 heat, appears at 0:35', tx + 46, 350, F.desc, '#cfd9e4', 'left', 'middle');
+    drawSpikeAt(ix, 381, 0.2, 0.82);
+    txt('FROST SPIKE', tx, 381, F.bold, '#cfe9ff', 'left', 'middle'); txt('lethal on touch', tx + 90, 381, F.desc, '#cfd9e4', 'left', 'middle');
+    rect(ix - 17, 408, 34, 10, '#273850'); rect(ix - 16, 409, 10, 8, '#1f6f9c'); rect(ix - 6, 409, 13, 8, '#c1832c'); rect(ix + 7, 409, 9, 8, '#b23f25');
+    txt('HEAT', tx, 413, F.bold, '#f5efe4', 'left', 'middle'); txt('0 freezes, 100 burns', tx + 46, 413, F.desc, '#cfd9e4', 'left', 'middle');
+    rect(px + 1, 432, pw - 2, 1, '#1c2a3c');
+    txt('Eat only when the meter is low. Greed kills.', W / 2, 455, F.desc, '#a9b8c9', 'center', 'middle');
+    txt('ARROWS · WASD · DRAG TO MOVE      P PAUSE      M MUTE', W / 2, 502, F.small, '#8ea1b8', 'center', 'middle');
+    rect(104, 526, 272, 50, '#7c3212'); rect(104, 522, 272, 50, '#ff8a3a'); rect(104, 522, 272, 2, '#ffb066');
+    txt('ENTER · SPACE · TAP TO START', W / 2, 547, F.btn, '#1a0e06', 'center', 'middle');
+    txt(best > 0 ? 'BEST ' + best : 'BEST —', 52, 612, F.label, best > 0 ? '#ffc66b' : '#73859c', 'left', 'middle');
+    txt('v' + GAME_VERSION + (muted ? '  ·  MUTED' : ''), 428, 612, F.tiny, '#5c7089', 'right', 'middle');
+    drawMuteButton();
+  }
+  function drawPause() {
+    g.fillStyle = 'rgba(4,7,12,0.72)'; g.fillRect(0, 0, W, H);
+    rect(110, 246, 260, 142, '#0b111b'); g.strokeStyle = '#2a3a50'; g.lineWidth = 1; g.strokeRect(110.5, 246.5, 259, 141);
+    rect(110, 246, 260, 4, '#ffb347');
+    txt('PAUSED', W / 2, 292, F.mid, '#f5efe4', 'center', 'middle');
+    txt('P OR TAP TO RESUME', W / 2, 330, F.bold, '#c8d4e2', 'center', 'middle');
+    txt('R RESTARTS  ·  M MUTES', W / 2, 354, F.small, '#7f92a8', 'center', 'middle');
+  }
+  function deathColor(cause) { return cause === 'burned' ? '#ff7a45' : (cause === 'frozen' ? '#6fd3ff' : (cause === 'whiteout' ? '#e6fbff' : '#bfeaff')); }
+  function deathTitle(cause) { return cause === 'burned' ? 'BURNED ALIVE' : (cause === 'frozen' ? 'FROZEN SOLID' : (cause === 'whiteout' ? 'WHITEOUT' : 'FROST-SKEWERED')); }
+  function deathLine(cause) {
+    if (cause === 'burned') return 'Heat hit 100. You fed the flame too well.';
+    if (cause === 'frozen') return 'Heat hit 0. The cold got there first.';
+    if (cause === 'whiteout') return 'The contracting ring closed around you.';
+    return 'A frost spike caught you in the rim.';
+  }
+  function drawDeath() {
+    const c = deathColor(deathCause);
+    if (!reduceMotion) {
+      if (deathCause === 'burned') { g.globalAlpha = clamp(1 - deathAnim / 0.5, 0, 1) * 0.95; rect(0, 0, W, H, '#fff6e4'); }
+      else if (deathCause === 'frozen') { g.globalAlpha = clamp(1 - deathAnim / 0.85, 0, 1) * 0.6; rect(0, 0, W, H, '#2a79b5'); }
+      else { g.globalAlpha = clamp(1 - deathAnim / 0.4, 0, 1) * 0.6; rect(0, 0, W, H, '#dff7ff'); }
+      g.globalAlpha = 1;
+    }
+    const p = reduceMotion ? 1 : clamp((deathAnim - 0.06) / 0.22, 0, 1);
+    g.save(); g.globalAlpha = p;
+    g.fillStyle = 'rgba(4,7,12,0.8)'; g.fillRect(0, 0, W, H);
+    rect(56, 158, 368, 334, '#0b111b'); g.strokeStyle = '#2a3a50'; g.lineWidth = 1; g.strokeRect(56.5, 158.5, 367, 333); rect(56, 158, 368, 4, c);
+    txt('CAUSE OF DEATH', W / 2, 186, F.label, '#73859c', 'center', 'middle');
+    txt(deathTitle(deathCause), W / 2, 224, F.mid, c, 'center', 'middle');
+    txt(deathLine(deathCause), W / 2, 252, F.desc, '#b9c6d6', 'center', 'middle');
+    rect(84, 272, 312, 1, '#1f2d40');
+    txt(newBest ? 'NEW BEST' : 'SCORE', W / 2, 292, F.label, newBest ? '#ffc66b' : '#73859c', 'center', 'middle');
+    txt(String(score), W / 2, 338, F.big, '#f5efe4', 'center', 'middle');
+    txt('BEST ' + best + '   ·   TIME ' + fmtTime(elapsed), W / 2, 374, F.body, '#c8d4e2', 'center', 'middle');
+    rect(100, 396, 280, 48, '#7c3212'); rect(100, 392, 280, 48, '#ff8a3a'); rect(100, 392, 280, 2, '#ffb066');
+    txt('R · ENTER · TAP TO RUN AGAIN', W / 2, 416, F.btn, '#1a0e06', 'center', 'middle');
+    txt('BEST IS SAVED ON THIS DEVICE  ·  V' + GAME_VERSION, W / 2, 466, F.tiny, '#5c7089', 'center', 'middle');
+    g.restore();
+  }
+  function draw() {
+    g.setTransform(DPR, 0, 0, DPR, 0, 0); rect(0, 0, W, H, '#070a10');
+    if (state === 'title') { drawTitle(); return; }
+    g.save();
+    if (!reduceMotion && shake > 0.2) g.translate(Math.sin(shake * 31.7) * shake * 0.55, Math.cos(shake * 27.3) * shake * 0.45);
+    drawWorld(elapsed);
+    g.restore();
+    if (state === 'dead') drawDeath(); else if (paused) drawPause();
+  }
+
+  // ---- input ---------------------------------------------------------------------
+  function eventCode(e) {
+    if (e.code) return e.code;
+    const k = (e.key || '').toLowerCase();
+    if (k === 'arrowleft') return 'ArrowLeft';
+    if (k === 'arrowright') return 'ArrowRight';
+    if (k === 'arrowup') return 'ArrowUp';
+    if (k === 'arrowdown') return 'ArrowDown';
+    if (k === 'a') return 'KeyA';
+    if (k === 'd') return 'KeyD';
+    if (k === 'w') return 'KeyW';
+    if (k === 's') return 'KeyS';
+    if (k === 'r') return 'KeyR';
+    if (k === 'm') return 'KeyM';
+    if (k === 'p') return 'KeyP';
+    if (k === 'escape') return 'Escape';
+    if (k === 'enter') return 'Enter';
+    if (k === ' ' || k === 'spacebar') return 'Space';
+    return '';
+  }
+  function syncKeys() {
+    keys.left = !!(held.ArrowLeft || held.KeyA); keys.right = !!(held.ArrowRight || held.KeyD);
+    keys.up = !!(held.ArrowUp || held.KeyW); keys.down = !!(held.ArrowDown || held.KeyS);
+  }
+  function isDirCode(c) { return c === 'ArrowLeft' || c === 'ArrowRight' || c === 'ArrowUp' || c === 'ArrowDown' || c === 'KeyA' || c === 'KeyD' || c === 'KeyW' || c === 'KeyS'; }
+
+  window.addEventListener('keydown', function (e) {
+    const c = eventCode(e), k = (e.key || '').toLowerCase();
+    if (!c) return;
+    if (isDirCode(c) || c === 'Space' || k === ' ' || k === 'spacebar') { if (e.preventDefault) e.preventDefault(); }
+    initAudio();
+    if (c === 'KeyR') { if (!e.repeat) startRun(); return; }
+    if (c === 'KeyM') { if (!e.repeat) toggleMute(); return; }
+    if (c === 'KeyP' || c === 'Escape') { if (!e.repeat) togglePause(); return; }
+    if (c === 'Enter' || c === 'NumpadEnter' || c === 'Space') {
+      if (e.repeat) return;
+      if (state === 'title' || state === 'dead') startRun();
+      else if (paused && state === 'playing') { paused = false; lastFrame = 0; }
+      return;
+    }
+    if (isDirCode(c)) { held[c] = true; syncKeys(); }
+  });
+  window.addEventListener('keyup', function (e) { const c = eventCode(e); if (c && isDirCode(c)) { delete held[c]; syncKeys(); } });
+  window.addEventListener('blur', function () { clearHeld(); ptr.down = false; ptr.id = -1; });
+
+  function mapPointer(e) {
+    const r = cv.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * W / (r.width || W), y: (e.clientY - r.top) * H / (r.height || H) };
+  }
+  function releasePointer(e) { if (e && e.pointerId !== undefined && e.pointerId !== ptr.id) return; ptr.down = false; ptr.id = -1; }
+  cv.addEventListener('pointerdown', function (e) {
+    if (e.preventDefault) e.preventDefault();
+    initAudio();
+    const pt = mapPointer(e);
+    if (state !== 'dead' && inRect(pt.x, pt.y, BTN_MUTE)) { toggleMute(); return; }
+    if (state === 'playing' && inRect(pt.x, pt.y, BTN_PAUSE)) { togglePause(); return; }
+    if (state === 'title' || state === 'dead') { startRun(); return; }
+    if (paused) { paused = false; lastFrame = 0; return; }
+    ptr.down = true; ptr.id = e.pointerId; ptr.x = pt.x; ptr.y = pt.y;
+    try { if (cv.setPointerCapture) cv.setPointerCapture(e.pointerId); } catch (err) {}
+  }, { passive: false });
+  cv.addEventListener('pointermove', function (e) {
+    if (!ptr.down || (e.pointerId !== undefined && e.pointerId !== ptr.id)) return;
+    if (e.preventDefault) e.preventDefault();
+    const pt = mapPointer(e); ptr.x = clamp(pt.x, 0, W); ptr.y = clamp(pt.y, 0, H);
+  }, { passive: false });
+  cv.addEventListener('pointerup', releasePointer);
+  cv.addEventListener('pointercancel', releasePointer);
+  cv.addEventListener('lostpointercapture', function () { ptr.down = false; ptr.id = -1; });
+  cv.addEventListener('contextmenu', function (e) { if (e.preventDefault) e.preventDefault(); });
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || document.visibilityState === 'hidden') {
+      if (state === 'playing' && !paused) { paused = true; autoPaused = true; }
+      clearHeld(); ptr.down = false; ptr.id = -1; lastFrame = 0;
+    } else if (autoPaused) {
+      autoPaused = false;
+      if (state === 'playing') { paused = false; lastFrame = 0; }
+    }
+  });
+
+  // ---- the loop ------------------------------------------------------------------
+  function frame(ts) {
+    if (!lastFrame) lastFrame = ts;
+    let dt = (ts - lastFrame) / 1000;
+    lastFrame = ts;
+    if (!(dt > 0)) dt = 0; else if (dt > 0.05) dt = 0.05;
+    update(dt); draw(); window.requestAnimationFrame(frame);
+  }
+  window.requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
